@@ -1,0 +1,17 @@
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+.vscode/*.log
+.azure-deployment-secrets/
+Thumbs.db
+.DS_Store

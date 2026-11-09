@@ -1,0 +1,17 @@
+[
+  {
+    "description": "Our Java API returns HTTP 500 after deployment, and logs show Oracle connection timeouts. Users cannot process orders."
+  },
+  {
+    "description": "Customers receive an invalid session message after signing in with single sign-on."
+  },
+  {
+    "description": "The reporting service is healthy, but dashboards take more than two minutes to load during peak hours."
+  },
+  {
+    "description": "The payment integration intermittently resets connections between 8:00 and 8:15 every morning."
+  },
+  {
+    "description": "A worker deployment completed successfully, but no jobs have been processed for thirty minutes."
+  }
+]

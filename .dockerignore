@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv
+.git
+.gitignore
+__pycache__
+.pytest_cache
+*.py[cod]
+*.log
+*.db
+*.db-shm
+*.db-wal
+.azure-deployment-secrets
