@@ -1,0 +1,107 @@
+[
+  {
+    "source_id": "oracle-ora-12170",
+    "title": "Oracle Database Error Help: ORA-12170",
+    "url": "https://docs.oracle.com/en/error-help/db/ora-12170/",
+    "keywords": [
+      "database",
+      "connection",
+      "timeout",
+      "network",
+      "firewall",
+      "connect",
+      "latency",
+      "listener",
+      "logs",
+      "jdbc"
+    ],
+    "priority_terms": [
+      "oracle",
+      "ora-12170",
+      "ora-03136",
+      "sqlnet",
+      "tnsnames"
+    ],
+    "guidance": "For Oracle ORA-12170, first identify whether the timeout is at TCP connect, outbound connect, or receive. Verify client-to-server reachability and inspect the Oracle connection ID in trace files. Review the applicable client or server timeout settings and logs; change timeout values only after diagnosing the failing stage. Check Oracle logs for suspicious connection attempts before changing inbound-authentication timeouts."
+  },
+  {
+    "source_id": "postgres-connection-settings",
+    "title": "PostgreSQL Documentation: Connections and Authentication",
+    "url": "https://www.postgresql.org/docs/current/runtime-config-connection.html",
+    "keywords": [
+      "database",
+      "connection",
+      "timeout",
+      "pool",
+      "network",
+      "port",
+      "authentication",
+      "capacity"
+    ],
+    "priority_terms": [
+      "postgres",
+      "postgresql",
+      "max_connections",
+      "listen_addresses",
+      "pg_hba"
+    ],
+    "guidance": "For PostgreSQL connection failures, verify that the server listens on the expected interface and port, then review client authentication and available connection capacity. PostgreSQL allocates resources based on max_connections, so measure connection demand and consider pooling before increasing it. Confirm changes with the database owner."
+  },
+  {
+    "source_id": "opentelemetry-traces",
+    "title": "OpenTelemetry Documentation: Traces",
+    "url": "https://opentelemetry.io/docs/concepts/signals/traces/",
+    "keywords": [
+      "request",
+      "logs",
+      "service",
+      "error",
+      "performance",
+      "latency",
+      "slow",
+      "deployment",
+      "http",
+      "500",
+      "5xx",
+      "dependency",
+      "trace",
+      "span"
+    ],
+    "priority_terms": [
+      "tracing",
+      "trace",
+      "span",
+      "latency",
+      "slow",
+      "http 500",
+      "http 5xx",
+      "deployment"
+    ],
+    "guidance": "Use a distributed trace to follow a failed or slow request across application and dependency spans. Compare affected requests with healthy requests, find where errors or latency first appear, and correlate the trace with logs using its trace context. A trace narrows investigation; it does not by itself prove root cause."
+  },
+  {
+    "source_id": "owasp-session-management",
+    "title": "OWASP Session Management Cheat Sheet",
+    "url": "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+    "keywords": [
+      "login",
+      "authentication",
+      "expired",
+      "redirect",
+      "token",
+      "session",
+      "cookie",
+      "browser"
+    ],
+    "priority_terms": [
+      "sso",
+      "single sign on",
+      "session",
+      "cookie",
+      "oauth",
+      "oidc",
+      "saml"
+    ],
+    "guidance": "For repeated invalid-session reports, check whether the server-side session expires or is lost between requests, and verify that the browser sends the intended session cookie with the expected domain, path, and security attributes. Compare identity-provider and application timestamps and correlate one affected login across both systems. Do not collect session IDs in tickets or logs, and do not weaken cookie protections as a diagnostic shortcut."
+  }
+]

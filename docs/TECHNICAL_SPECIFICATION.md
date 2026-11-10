@@ -8,9 +8,9 @@
 
 ## 1. Executive overview
 
-AI Support Copilot is a Python 3 web API built with FastAPI. It accepts a support incident description, asks the OpenAI Responses API for a structured triage, persists the description and result, and returns JSON. Review endpoints let an authenticated caller track human review status. SQLite is the local default; PostgreSQL and Azure Cosmos DB implementations can be selected by configuration.
+AI Support Copilot is a Python 3 web API built with FastAPI. It retrieves relevant guidance from a small local troubleshooting catalog, asks the OpenAI Responses API for a structured cited triage, persists the description and result, and returns JSON. Retrieval uses keyword overlap and priority terms, not embeddings. Review endpoints let an authenticated caller track human review status. SQLite is the local default; PostgreSQL and Azure Cosmos DB implementations can be selected by configuration.
 
-This is a backend/API project, not a browser application. FastAPI also serves interactive OpenAPI documentation at `/docs`.
+This is a backend/API project with a small same-origin browser dashboard served by FastAPI. It uses plain HTML, CSS, and JavaScript; there is no separate frontend runtime or build step. FastAPI also serves interactive OpenAPI documentation at `/docs`.
 
 ### Main components
 
@@ -18,18 +18,22 @@ This is a backend/API project, not a browser application. FastAPI also serves in
 |---|---|---|
 | HTTP/API | Routes, request IDs, authentication, rate limiting, exception-to-HTTP mapping | [`app/main.py`](../app/main.py) |
 | Validation/contracts | Pydantic request, response, persistence, and review-history models | [`app/models.py`](../app/models.py) |
-| AI integration | Prompt and asynchronous OpenAI structured-output call | [`app/incident_service.py`](../app/incident_service.py) |
+| AI integration | Curated keyword retrieval, prompt grounding, citation validation, and asynchronous OpenAI structured-output call | [`app/incident_service.py`](../app/incident_service.py), [`app/knowledge_base.py`](../app/knowledge_base.py) |
+| Troubleshooting knowledge | Curated diagnostic guidance and canonical source URLs | [`data/troubleshooting_knowledge.json`](../data/troubleshooting_knowledge.json) |
 | Persistence | SQLite, PostgreSQL, and Cosmos DB implementations plus backend selection | [`app/database.py`](../app/database.py) |
 | Configuration | Environment and `.env` settings | [`app/settings.py`](../app/settings.py) |
 | Request throttling | In-process sliding-window rate limiter | [`app/rate_limit.py`](../app/rate_limit.py) |
+| Browser dashboard | Incident analysis, history filters, review updates, CSV export | [`app/static/`](../app/static/) |
 | Deployment | Azure Container Apps, Cosmos DB, managed environment | [`infra/main.bicep`](../infra/main.bicep) |
-| Verification | FastAPI TestClient tests with mocked AI and temporary SQLite | [`tests/test_main.py`](../tests/test_main.py) |
+| Verification | FastAPI TestClient and Chromium dashboard tests with mocked API and temporary SQLite | [`tests/`](../tests/) |
 
 ### Architecture at a glance
 
 ```text
 Caller
   │ HTTP + X-API-Key (except public GET /health)
+  ▼
+Browser dashboard at /
   ▼
 FastAPI middleware: request ID + timing + safe request log
   ▼
@@ -58,30 +62,45 @@ The app is a single deployable service. The storage classes share a similar purp
 2. The middleware accepts a supplied `X-Request-ID` or creates a UUID, records a start time, and stores the ID on the request.
 3. FastAPI validates the JSON against `IncidentRequest`; descriptions must contain 1–10,000 characters.
 4. Route dependencies verify the configured application token and enforce the per-process request limit.
-5. `IncidentAnalyzer.analyze()` checks that an OpenAI key is configured, then calls the asynchronous Responses API using the configured model and `IncidentAnalysis` as the structured output schema.
-6. The API layer saves the input and analysis using the middleware request ID as the incident's `request_id`.
-7. The route returns the analysis. Middleware adds `X-Request-ID` to the response and logs method, path, status, duration, and request ID, but not request headers or incident text.
+5. `IncidentAnalyzer` retrieves up to three relevant entries from the local curated knowledge file using keyword and priority-term overlap. The LLM receives the retrieved guidance and returns source IDs with its structured assessment.
+6. The analyzer accepts only IDs from the retrieved entries, attaches their canonical titles and HTTPS URLs, forces human review, and returns the assessment.
+7. The API layer saves the input and analysis using the middleware request ID as the incident's `request_id`.
+8. The route returns the analysis. Middleware adds `X-Request-ID` to the response and logs method, path, status, duration, and request ID, but not request headers or incident text.
 
 If AI analysis fails, the route maps known AI/validation failures to HTTP 502 and does not save an incident. A persistence exception is not explicitly translated by the route and therefore becomes a server error handled by the framework.
 
 ### 2.2 List incidents
 
-`GET /api/incidents` requires `X-API-Key`. The selected store returns up to its default 100 records; the route then filters the in-memory results by optional `status` and `severity` query parameters. This means those filters apply after the store's limit, not inside the database query.
+`GET /api/incidents` requires `X-API-Key`. The route passes optional `status`, `severity`, case-insensitive substring `search`, and inclusive UTC creation-date bounds (`created_from`, `created_to`, in `YYYY-MM-DD` form) to the selected store. Matching is applied before counting and paging. If both date bounds are provided, `created_from` must not be later than `created_to`. The default page size is 100 (preserving the earlier list cap); clients can request a smaller page with `page` and `page_size`.
 
-### 2.3 Update human review
+The response remains a JSON array for client compatibility. Pagination details are provided in `X-Total-Count`, `X-Total-Pages`, `X-Page`, and `X-Page-Size` headers. Filtered queue metrics for all matching records—not just the current page—are provided in `X-Needs-Review-Count` and `X-High-Severity-Count`. A page beyond the end returns an empty array with the same matching-result metadata.
+
+### 2.3 Retrieve troubleshooting guidance
+
+`KnowledgeBase` loads `data/troubleshooting_knowledge.json` and ranks entries using deterministic keyword overlap with priority-term weighting. The current corpus contains official Oracle, PostgreSQL, OpenTelemetry, and OWASP references. This is a lightweight lexical baseline, not embedding-based semantic search. The prompt treats incident text as untrusted data and asks the model to cite source IDs; the service maps only retrieved IDs to canonical catalog URLs, preventing model-invented citation links. No matching entries produce an explicit no-reference context and an empty citation list.
+
+### 2.4 Update human review
 
 `PATCH /api/incidents/{request_id}/review` requires `X-API-Key`. FastAPI validates the requested status, reviewer, and optional notes. The store updates the current review fields and appends a timestamped history entry. `resolved_at` is set for `resolved` or `closed` and cleared for other statuses in SQLite/PostgreSQL. Cosmos DB only sets it for resolved/closed updates; it does not clear an existing value when reopened.
+
+### 2.5 Export incident CSV
+
+The dashboard's CSV export requests every page matching the current search and filters, then creates the file in the browser. The export includes incident descriptions and review notes, so the resulting file must be treated as sensitive. Cells beginning with spreadsheet formula characters are prefixed to reduce formula-injection risk.
+
 
 ## 3. HTTP API contracts
 
 | Method and path | Authentication | Request | Success response | Notable errors |
 |---|---|---|---|---|
+| `GET /` | None | None | Dashboard HTML | Serves the browser UI; API actions from the page still require `X-API-Key` |
 | `GET /health` | None | None | `{"status":"ok"}` plus request ID | Does not check OpenAI or database readiness |
 | `POST /api/incidents/analyze` | `X-API-Key`; rate-limited | `{"description":"..."}` | `IncidentAnalysis` JSON plus request ID | 401 missing token, 403 wrong token, 422 invalid body, 429 limited, 502 known AI failures |
-| `GET /api/incidents` | `X-API-Key` | Optional `status`, `severity` query values | Array of `IncidentRecord` | 401/403; invalid enum query values are rejected by FastAPI |
+| `GET /api/incidents` | `X-API-Key` | Optional `status`, `severity`, `search` (up to 200 chars), `created_from`, `created_to` (inclusive UTC dates), `page` (1+), `page_size` (1–100) | Array of `IncidentRecord`; pagination and filtered queue-metric headers described above | 401/403; invalid enum, date-range, or pagination values are rejected |
 | `PATCH /api/incidents/{request_id}/review` | `X-API-Key` | `IncidentReviewRequest` JSON | Updated `IncidentRecord` | 401/403, 404 unknown incident, 422 invalid body |
 
 OpenAPI schema and Swagger UI are generated by FastAPI at `/openapi.json` and `/docs`.
+
+The browser dashboard is served at `/`; its JavaScript calls these same-origin API endpoints and does not embed credentials. The caller enters the server's application token. The frontend keeps the token in `sessionStorage` for the current browser tab, attaches it as `X-API-Key`, and removes it when cleared or when the API rejects it. If browser session storage is disabled, the token remains in page memory only. `sessionStorage` is not an XSS boundary; scripts executing in this origin could access it. Untrusted server-provided text is rendered with DOM `textContent` rather than interpreted as markup.
 
 ### Authentication and throttling details
 
@@ -177,21 +196,60 @@ The template accepts image and registry parameters, but does not create an Azure
 
 Each subsection below explains the complete authored code file by related line ranges. Imports and module-level initialization are included so the map is useful when reading the source from top to bottom.
 
-### [`app/main.py`](../app/main.py) — HTTP composition and routes (181 lines)
+### [`app/main.py`](../app/main.py) — HTTP composition and routes (186 lines)
 
 | Lines | What the code does |
 |---|---|
-| 1–30 | Imports FastAPI, OpenAI error types, Pydantic validation, truststore, application components, and settings. `inject_into_ssl()` installs the system trust store into SSL handling. Creates the FastAPI app, API-key header parser, and logger; adds a stream handler only if one is not already attached. |
-| 32–60 | `add_request_id` middleware preserves an inbound `X-Request-ID` or creates a UUID, saves it on request state, and measures elapsed time. It logs a JSON event in `finally`, marking unhandled exceptions as status 500. When a response exists, it adds the request ID header. It deliberately omits request body and headers from logs. |
-| 62–66 | `get_settings()` is an `lru_cache`-backed factory; settings are loaded once per process. |
-| 68–72 | `get_analyzer()` lazily constructs and caches `IncidentAnalyzer` from the configured OpenAI key and model. |
-| 74–76 | `get_incident_store()` lazily chooses and caches the configured storage adapter. |
-| 78–88 | `require_api_key()` rejects missing/unusable server token configuration with 503, missing client header with 401, and invalid token with 403. Uses constant-time comparison for the supplied token. |
-| 90–108 | `enforce_rate_limit()` calls the shared in-memory limiter using configured request/window values. If limited, raises 429 with a `Retry-After` header. The route determines where this dependency is applied. |
-| 110–113 | Public `GET /health` returns the fixed status object. It does not probe downstream services. |
-| 115–144 | `POST /api/incidents/analyze` declares the `IncidentAnalysis` response contract, authentication/rate-limit dependencies, and injected analyzer/store. It calls AI, saves the result with the request ID and original description, and returns the structured analysis. Specific OpenAI/Pydantic/runtime failures become HTTP 502 with user-safe details. |
-| 146–162 | Authenticated `GET /api/incidents` requests records from the selected store and applies optional status and severity filters in Python. `IncidentStatus`/`IncidentSeverity` type aliases drive validation of query values. |
-| 164–181 | Authenticated review PATCH route validates the review body, calls `update_review`, translates missing incidents (and Cosmos SDK exceptions whose class name contains `NotFound`) to 404, and re-raises other failures. |
+| 1–34 | Imports FastAPI, static-file response support, OpenAI error types, Pydantic validation, truststore, application components, and settings. `inject_into_ssl()` installs the system trust store into SSL handling. Creates the FastAPI app and mounts frontend assets from `app/static`; creates the API-key header parser and logger; adds a stream handler only if one is not already attached. |
+| 36–64 | `add_request_id` middleware preserves an inbound `X-Request-ID` or creates a UUID, saves it on request state, and measures elapsed time. It logs a JSON event in `finally`, marking unhandled exceptions as status 500. When a response exists, it adds the request ID header. It deliberately omits request body and headers from logs. |
+| 66–70 | `get_settings()` is an `lru_cache`-backed factory; settings are loaded once per process. |
+| 72–76 | `get_analyzer()` lazily constructs and caches `IncidentAnalyzer` from the configured OpenAI key and model. |
+| 78–80 | `get_incident_store()` lazily chooses and caches the configured storage adapter. |
+| 82–92 | `require_api_key()` rejects missing/unusable server token configuration with 503, missing client header with 401, and invalid token with 403. Uses constant-time comparison for the supplied token. |
+| 94–112 | `enforce_rate_limit()` calls the shared in-memory limiter using configured request/window values. If limited, raises 429 with a `Retry-After` header. The route determines where this dependency is applied. |
+| 115–117 | Public `GET /` serves the dashboard HTML document. |
+| 120–123 | Public `GET /health` returns the fixed status object. It does not probe downstream services. |
+| 125–154 | `POST /api/incidents/analyze` declares the `IncidentAnalysis` response contract, authentication/rate-limit dependencies, and injected analyzer/store. It calls AI, saves the result with the request ID and original description, and returns the structured analysis. Specific OpenAI/Pydantic/runtime failures become HTTP 502 with user-safe details. |
+| 157–180 | Authenticated `GET /api/incidents` validates search and pagination inputs, delegates all filters and page offsets to the selected store, and sets pagination metadata headers. `IncidentStatus`/`IncidentSeverity` type aliases drive filter validation. |
+| 170–186 | Authenticated review PATCH route validates the review body, calls `update_review`, translates missing incidents (and Cosmos SDK exceptions whose class name contains `NotFound`) to 404, and re-raises other failures. |
+
+### [`app/static/index.html`](../app/static/index.html), [`app/static/styles.css`](../app/static/styles.css), and [`app/static/app.js`](../app/static/app.js) — browser dashboard
+
+- `index.html` supplies the semantic page structure: connection settings, incident-description form, assessment result region, queue metrics, search, status/severity and UTC date filters, CSV export, pagination controls, incident cards, and review controls. Labels and live feedback regions support keyboard and assistive-technology use.
+- `styles.css` provides the responsive desktop/mobile layout, queue search/pagination, status/severity styles, and focus states. It has no CSS framework or external font/image requests.
+- `app.js` keeps the API token in tab-scoped `sessionStorage` (with an in-memory fallback), calls the same-origin API, displays API errors, submits descriptions, renders assessment and history, applies search/status/severity/date filters, saves human review updates, and exports all matching incidents as CSV. It constructs dynamic content with DOM APIs and `textContent` so incident text is not parsed as HTML.
+
+| File and lines | What the code does |
+|---|---|
+| `index.html` 1–12 | Declares the document language, encoding, viewport, description, page title, stylesheet, and deferred JavaScript. |
+| `index.html` 14–41 | Builds the top navigation, API connection toggle, page introduction, and human-review notice. |
+| `index.html` 43–55 | Defines the initially hidden API-token panel and form. |
+| `index.html` 57–83 | Defines the incident description input, length limit/count, submit action, feedback region, and structured analysis result container. |
+| `index.html` 85–116 | Defines matching incident totals and filtered, all-match review/severity metrics. |
+| `index.html` 118–171 | Defines incident search, status/severity/date filters, refresh and CSV export controls, dynamic incident list, and pagination controls. |
+| `index.html` 173–179 | Renders the footer and closes the document. |
+| `styles.css` 1–184 | Defines the color/type tokens, reset, app shell, navigation, buttons, and focus/hover states. |
+| `styles.css` 186–353 | Styles the hero, connection panel, token entry, and primary workspace columns. |
+| `styles.css` 354–498 | Styles form controls, feedback messages, and the AI assessment result. |
+| `styles.css` 500–628 | Styles assessment lists, queue statistics, and overview notes. |
+| `styles.css` 630–797 | Styles history heading, filters, incident cards, status and severity badges. |
+| `styles.css` 799–973 | Styles incident details, review history/form, empty state, footer, and screen-reader-only text. |
+| `styles.css` 975–1045 | At widths up to 760px, stacks main panels and adapts history/review controls for tablets and phones. |
+| `styles.css` 1047–1108 | At widths up to 440px, tightens spacing and stacks forms/details for narrow phones. |
+| `app.js` 1–51 | Resolves page elements, defines page sizes and CSV fields, and loads the tab-scoped API token with an in-memory fallback. |
+| `app.js` 53–97 | Implements live feedback, busy buttons, token storage, and synchronized connection-panel accessibility state. |
+| `app.js` 99–141 | Provides safe DOM construction, badges, date formatting, and list-section rendering. |
+| `app.js` 143–183 | Renders the latest structured AI assessment and the audit history for an incident. |
+| `app.js` 185–226 | Builds a validated review form and binds its submission to the selected incident. |
+| `app.js` 227–258 | Builds each incident card, including description, category, severity, status, causes, checks, review history, and update controls. |
+| `app.js` 260–302 | Renders empty states, updates queue metrics and pagination controls, and validates pagination metadata headers. |
+| `app.js` 293–326 | Validates pagination metadata and builds shared search, status, severity, and UTC date-filter parameters. |
+| `app.js` 327–412 | Safely encodes CSV cells and exports all matching API pages with progress and error feedback. |
+| `app.js` 413–458 | Performs authenticated same-origin JSON requests and translates authentication, server-configuration, and rate-limit errors into user-readable feedback. |
+| `app.js` 459–514 | Loads server-side search/filter/page results, reads pagination headers, renders page metadata, and handles loading/error states. |
+| `app.js` 515–546 | Validates and sends human-review changes, then refreshes the list. |
+| `app.js` 547–584 | Submits incident analysis, renders its result, updates the character count, and restores button state. |
+| `app.js` 585–666 | Handles token save/clear, settings visibility, empty-state connection, refresh/export/filter/pagination events, and initial page setup. |
 
 ### [`app/models.py`](../app/models.py) — validation and API/persistence shapes (54 lines)
 
@@ -223,20 +281,20 @@ Each subsection below explains the complete authored code file by related line r
 | 32–59 | `initialize()` creates the base `incidents` table if absent, inspects existing columns, and adds review-related fields for an older schema. This is a simple additive migration mechanism. |
 | 61–76 | `save()` inserts request ID, description, serialized analysis, and current database time; fetches the inserted row and converts it to the API model. |
 | 78–86 | `get_by_id()` loads by numeric SQLite ID or raises `LookupError`. |
-| 88–106 | `list()` loads newest records, optionally filtering by status, with a default limit of 100. |
+| 92–136 | `list()` preserves the legacy list behavior by delegating to `list_page()`. The paged query applies status/severity/search predicates before counting and applying limit/offset. |
 | 108–141 | `update_review()` loads the existing record, appends an ISO UTC history entry, updates current review values and timestamps, sets/clears `resolved_at` based on status, and returns the refreshed record. |
 | 143–151 | `get_by_request_id()` fetches using the unique request ID or raises `LookupError`. |
 | 153–168 | `_to_record()` parses stored analysis JSON and review-history JSON back into Pydantic models. |
 | 170–182 | `PostgreSQLIncidentStore` constructor chooses either a complete `conninfo` URL or individual connection parameters, then initializes the database. |
 | 184–206 | PostgreSQL `initialize()` creates the incidents table with JSONB/time-aware columns and adds review columns if they do not already exist. |
 | 208–220 | PostgreSQL `save()` inserts a record with parameterized SQL and returns database-generated fields; absence of a returned row is treated as a runtime error. |
-| 222–234 | PostgreSQL `list()` reads up to the requested limit, newest first. |
+| 252–298 | PostgreSQL `list()` delegates to `list_page()`, which applies parameterized filters before its total-count and newest-first page queries. |
 | 236–264 | PostgreSQL `update_review()` reads current history, appends an entry, updates review fields, returns the updated database row, and raises `LookupError` if no incident matches. |
 | 266–279 | `get_by_request_id()` selects one row by unique ID and raises when absent. |
 | 281–303 | PostgreSQL `_to_record()` handles driver output where JSONB might already be a Python value or might be string data, then maps positional columns into `IncidentRecord`. |
 | 305–312 | `CosmosIncidentStore` creates a Cosmos client, creates the database if needed, and creates the container using `/request_id` as partition key. |
 | 314–333 | Cosmos `save()` builds a document with IDs, generated `record_id`, incident content, serialized analysis, review defaults, and UTC creation time, then upserts it. |
-| 335–340 | Cosmos `list()` runs a cross-partition ordered query and takes at most the requested number of records. |
+| 398–456 | Cosmos `list()` delegates to `list_page()`, which counts filtered matches and uses an ordered cross-partition `OFFSET`/`LIMIT` query. |
 | 342–362 | Cosmos `update_review()` reads by document/partition ID, appends review history, updates current fields/timestamp, optionally sets resolution time, replaces the document, and returns the converted record. |
 | 364–381 | Cosmos `_to_record()` maps document fields to the API model and supplies defaults for optional review fields/history. |
 | 383–402 | `create_incident_store()` implements the Cosmos → PostgreSQL URL → PostgreSQL host → SQLite selection order described above. |
@@ -261,27 +319,33 @@ Each subsection below explains the complete authored code file by related line r
 
 This is intentionally empty. Its presence marks `app` as a Python package for imports such as `app.main`.
 
-### [`tests/test_main.py`](../tests/test_main.py) — behavior tests (239 lines)
+### [`tests/test_main.py`](../tests/test_main.py) — behavior tests
 
 The suite uses FastAPI's in-process `TestClient`; it does not start a network server or call OpenAI. Analyzer calls are replaced with async mocks. Each test runs against a temporary SQLite file.
 
 | Lines | What the code does |
 |---|---|
-| 1–17 | Imports test utilities, app dependencies, models, and rate-limit reset helper; constructs the client and a fixed test-only token. |
-| 19–27 | Autouse fixture clears dependency overrides and rate limits, creates a temporary SQLite store for each test, installs the store override, then cleans up overrides/counters. |
-| 29–34 | `configure_authentication()` overrides settings with a test API token and a small request limit. |
-| 37–41 | Confirms health returns HTTP 200 and the expected JSON. |
-| 43–46 | Confirms health responses have a request ID. |
-| 48–54 | Confirms a caller-provided request ID is preserved. |
-| 56–74 | Confirms request logging is JSON and excludes headers and incident payload data. |
-| 76–107 | Mocks the analyzer and checks a successful authenticated analyze response has structured fields and human review enabled. |
-| 109–139 | Checks end-to-end within the test client that analysis is stored and then returned from the authenticated incident list. |
-| 141–149 | Confirms an empty description fails Pydantic request validation with HTTP 422. |
-| 151–158 | Confirms a missing API token returns HTTP 401. |
-| 160–167 | Confirms a wrong API token returns HTTP 403. |
-| 170–193 | Confirms the configured limit allows two analyze requests and rejects the third with HTTP 429 and a numeric `Retry-After`. |
-| 195–230 | Seeds an incident, applies two review updates, verifies resolved status/timestamp/history, and checks server-side response filtering by status and severity. |
-| 232–239 | Confirms reviewing an unknown incident returns HTTP 404. |
+| 1–19 | Imports test utilities, app dependencies, models, and rate-limit reset helper; constructs the client and a fixed test-only token. |
+| 21–29 | Autouse fixture clears dependency overrides and rate limits, creates a temporary SQLite store for each test, installs the store override, then cleans up overrides/counters. |
+| 31–36 | `configure_authentication()` overrides settings with a test API token and a small request limit. |
+| 38–42 | Confirms health returns HTTP 200 and the expected JSON. |
+| 44–67 | Confirms the public dashboard and its CSS/JavaScript assets are served without API authentication. |
+| 69–72 | Confirms health responses have a request ID. |
+| 74–80 | Confirms a caller-provided request ID is preserved. |
+| 82–100 | Confirms request logging is JSON and excludes headers and incident payload data. |
+| 102–133 | Mocks the analyzer and checks a successful authenticated analyze response has structured fields and human review enabled. |
+| 135–165 | Checks end-to-end within the test client that analysis is stored and then returned from the authenticated incident list. |
+| 167–204 | Confirms status/severity filters are applied before the default record limit so older matching incidents still appear. |
+| 206–266 | Confirms paged list results, metadata headers, filtered substring search, and literal wildcard escaping. |
+| 267–277 | Confirms invalid pagination values are rejected by FastAPI. |
+| 278–334 | Mocks PostgreSQL INSERT response conversion and asserts all fields used by `IncidentRecord` are returned. |
+| 335–371 | Checks PostgreSQL's parameterized filters, search pattern, count query, and offset/limit query. |
+| 372–412 | Checks Cosmos' filtered count query and cross-partition paginated search query. |
+| 307–315 | Confirms an empty description fails Pydantic request validation with HTTP 422. |
+| 317–324 | Confirms a missing API token returns HTTP 401. |
+| 326–334 | Confirms a wrong API token returns HTTP 403. |
+| 336–359 | Confirms the configured limit allows two analyze requests and rejects the third with HTTP 429 and a numeric `Retry-After`. |
+| 361–405 | Seeds an incident, applies review updates, verifies status/timestamp/history, checks filtering, and confirms an unknown incident returns HTTP 404. |
 
 ### [`infra/main.bicep`](../infra/main.bicep) — Azure resources (173 lines)
 
@@ -376,7 +440,7 @@ Do not copy a real credential into this tracked template.
 
 - **AI output is advisory:** output is model-generated, root cause is expressly unconfirmed, and the service forces human review true.
 - **Incident text goes to the AI provider:** callers should use synthetic or otherwise approved data and avoid sending sensitive customer details unless the applicable privacy controls permit it.
-- **No browser UI:** `/docs` is interactive API documentation, not a custom end-user application.
+- **Dashboard implementation:** `/` serves `app/static/index.html`; `/static/styles.css` and `/static/app.js` provide responsive styling and same-origin API interactions. No frontend packages or build tooling are required.
 - **No retrieval/citations:** sample incidents are not used in inference; no vector search or knowledge-base citations exist in this implementation.
 - **Rate limit scope:** process-local counters do not provide a coordinated limit across multiple Container App replicas.
 - **Authentication scope:** a shared static API token is used; there are no users, roles, or per-incident authorization rules.

@@ -2,15 +2,17 @@
 
 A portfolio-ready **first milestone** of an enterprise AI incident-triage assistant built with **Python, FastAPI, Pydantic, and the OpenAI Responses API**.
 
-The service accepts a support incident description, asks an LLM for structured analysis, and returns an incident category, severity, tentative causes, and suggested diagnostic steps. It **does not** verify the root cause or automatically perform actions. Every incident requires human review.
+The service retrieves relevant guidance from a small, curated knowledge base, then asks an LLM for a cited, structured incident analysis. It returns an incident category, severity, tentative causes, and suggested diagnostic steps. This first retrieval version uses local keyword matching, not embeddings. It **does not** verify the root cause or automatically perform actions. Every incident requires human review.
 
 ## What is included
 
 - `POST /api/incidents/analyze` — LLM-based incident analysis using structured output
 - `GET /health` — local health check
-- `GET /api/incidents` — authenticated incident history, with status/severity filters
+- `data/troubleshooting_knowledge.json` — curated Oracle, PostgreSQL, OpenTelemetry, and OWASP guidance with source links
+- `GET /api/incidents` — authenticated incident history, with search, status/severity/date filters, pagination, and filtered queue metrics
 - `PATCH /api/incidents/{request_id}/review` — authenticated human-review updates
-- Pydantic input and output validation
+- Browser dashboard at `/` — analyze incidents, search/filter/page through history, update reviews, and export matching incidents to CSV
+- Pydantic input and output validation, including validated citation links
 - `.env.example` for local configuration (real `.env` excluded by Git)
 - VS Code debugging configuration, Python extensions, and test discovery
 - Mocked pytest tests; tests do **not** require an API key or call OpenAI
@@ -62,7 +64,9 @@ Open the API documentation: **http://127.0.0.1:8000/docs**
 
 Check health: **http://127.0.0.1:8000/health**
 
-In the docs, expand `POST /api/incidents/analyze`, click **Try it out**, and submit:
+Open the dashboard at **http://127.0.0.1:8000/**. Choose **API connection** and enter the `API_AUTH_TOKEN` from your local `.env`, then analyze incidents and review the queue. Use **Created from** and **Created through** to filter by an inclusive UTC date range; these filters also apply to queue totals and CSV exports. The dashboard keeps the token in the current browser tab's session storage and sends it only to this app. Use **Clear** to remove it from the tab. **Export CSV** downloads every incident matching the current search and filters across all pages.
+
+Alternatively, open the API documentation at **http://127.0.0.1:8000/docs**, expand `POST /api/incidents/analyze`, click **Try it out**, and submit:
 
 ```json
 {
@@ -85,11 +89,19 @@ Expected response shape (values vary by model and question):
 
 ## Run automated tests
 
+Install the browser used by the dashboard interaction tests once:
+
+```powershell
+python -m playwright install chromium
+```
+
+Then run the test suite:
+
 ```powershell
 python -m pytest -q
 ```
 
-Tests mock the API, so they are free to run and work without an API key.
+Tests mock the API, so they do not require an API key or make OpenAI requests. Dashboard interaction tests run in Chromium.
 
 ## Run with Docker
 
@@ -136,10 +148,13 @@ JSON response for human review
 - Never upload `.env`, keys, private logs, real customer incidents, or secrets to GitHub or external AI services.
 - Use only synthetic incidents during portfolio development.
 - The analysis, history, and review endpoints require the `X-API-Key` header. The analysis endpoint has an in-process rate limit; the default is 10 requests per 60 seconds. The health endpoint is public.
+- The dashboard keeps the application token in the current tab's `sessionStorage`; this does not protect it from malicious scripts executing on the same origin. Keep the application and its static assets trusted.
+- CSV exports are created in the browser and may contain incident descriptions, notes, or other sensitive details. Share and store exported files only in approved locations.
 - Incident descriptions are sent to the configured OpenAI API for analysis and are stored in the selected database. Do not send sensitive information unless you have approval and appropriate privacy controls.
 - The in-memory rate limit is not shared across multiple app processes or Azure replicas; it is not a distributed abuse-prevention control.
 - The `/health` endpoint does not verify OpenAI connectivity.
 - Responses may be inaccurate; severity and suspected causes require human verification.
+- Knowledge retrieval is a keyword-matching baseline over a small curated set, not a comprehensive or semantically evaluated knowledge system. Open citations to verify recommendations; references do not establish that a source applies to every environment.
 - The Azure Bicep template creates public ingress. Before production use, review access restrictions, managed identity/secret management, TLS, distributed rate limiting, request-size controls, redaction, telemetry, and usage/budget controls.
 - Incident history is stored by the configured database. The Azure template configures a 30-day Cosmos DB container TTL. No vector search or document citations are implemented yet.
 
@@ -158,9 +173,9 @@ JSON response for human review
 ## Portfolio roadmap
 
 1. **Milestone 1 (this starter):** Run the API locally, analyze five synthetic incidents, add tests, commit code without secrets.
-2. **Milestone 2:** Create a synthetic troubleshooting knowledge base, generate embeddings, and implement semantic retrieval.
-3. **Milestone 3:** Implement RAG with clear citations and evaluate retrieval quality and unsupported claims.
-4. **Milestone 4:** Add durable ticket storage, Streamlit UI, Docker, secure deployment, screenshots, and an evaluation report.
+2. **Milestone 2 (baseline included):** Expand and evaluate the curated knowledge base; add embeddings and semantic retrieval when a larger corpus justifies them.
+3. **Milestone 3:** Measure retrieval quality and unsupported-claim rates, then improve RAG grounding and citations based on evaluation results.
+4. **Milestone 4:** Improve deployment security, add screenshots, and publish an evaluation report.
 
 Suggested portfolio metrics: classification accuracy, severity agreement, recall@3 for retrieval, unsupported-claim rate, latency, and cost per analysis.
 

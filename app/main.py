@@ -2,12 +2,16 @@ from functools import lru_cache
 from hmac import compare_digest
 import json
 import logging
+from datetime import date
+from pathlib import Path
 from time import perf_counter
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, Security
 from fastapi.security import APIKeyHeader
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from openai import APIConnectionError, AuthenticationError, RateLimitError
 from pydantic import ValidationError
 from truststore import inject_into_ssl
@@ -21,6 +25,8 @@ from app.settings import Settings
 inject_into_ssl()
 
 app = FastAPI(title="AI Support Copilot", version="1.0.0")
+static_directory = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=static_directory), name="static")
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 logger = logging.getLogger("ai_support_copilot")
 logger.setLevel(logging.INFO)
@@ -107,6 +113,11 @@ def enforce_rate_limit(
         )
 
 
+@app.get("/", include_in_schema=False)
+async def dashboard() -> FileResponse:
+    return FileResponse(static_directory / "index.html")
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -149,15 +160,38 @@ async def analyze_incident(
     dependencies=[Depends(require_api_key)],
 )
 async def list_incidents(
+    response: Response,
     incident_store: IncidentStore | PostgreSQLIncidentStore | CosmosIncidentStore = Depends(get_incident_store),
     status: IncidentStatus | None = None,
     severity: IncidentSeverity | None = None,
+    search: str | None = Query(default=None, max_length=200),
+    created_from: date | None = None,
+    created_to: date | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=100),
 ) -> list[IncidentRecord]:
-    records = incident_store.list()
-    if status is not None:
-        records = [record for record in records if record.status == status]
-    if severity is not None:
-        records = [record for record in records if record.analysis.severity == severity]
+    if created_from is not None and created_to is not None and created_from > created_to:
+        raise HTTPException(
+            status_code=422,
+            detail="created_from must be on or before created_to",
+        )
+
+    records, metrics = incident_store.list_page(
+        limit=page_size,
+        offset=(page - 1) * page_size,
+        status=status,
+        severity=severity,
+        search=search.strip() if search and search.strip() else None,
+        created_from=created_from,
+        created_to=created_to,
+    )
+    total_pages = (metrics.total_count + page_size - 1) // page_size
+    response.headers["X-Total-Count"] = str(metrics.total_count)
+    response.headers["X-Total-Pages"] = str(total_pages)
+    response.headers["X-Page"] = str(page)
+    response.headers["X-Page-Size"] = str(page_size)
+    response.headers["X-Needs-Review-Count"] = str(metrics.needs_review_count)
+    response.headers["X-High-Severity-Count"] = str(metrics.high_severity_count)
     return records
 
 
