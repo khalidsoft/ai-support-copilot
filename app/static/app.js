@@ -606,7 +606,7 @@ analyzeForm.addEventListener("submit", async (event) => {
     return;
   }
   const description = descriptionInput.value.trim();
-  const logFilename = logFilenameInput.value.trim();
+  const logFilename = logFilenameInput ? logFilenameInput.value.trim() : "";
   if (!description) {
     descriptionInput.focus();
     return;
@@ -627,7 +627,9 @@ analyzeForm.addEventListener("submit", async (event) => {
     renderAnalysis(await response.json());
     setFeedback(analyzeFeedback, "Analysis complete. Review the suggestions before taking action.");
     descriptionInput.value = "";
-    logFilenameInput.value = "";
+    if (logFilenameInput) {
+      logFilenameInput.value = "";
+    }
     updateCharacterCount();
     await loadIncidents();
   } catch (error) {

@@ -392,6 +392,31 @@ def test_dashboard_analyzes_incident_and_saves_human_review(
     assert page.get_by_text("Last reviewed by Dashboard Analyst").is_visible()
 
 
+def test_dashboard_analyzes_with_older_page_without_log_filename(
+    dashboard: tuple[Page, dict[str, object]],
+) -> None:
+    page, backend = dashboard
+
+    def serve_older_page(route: Route) -> None:
+        response = route.fetch()
+        html = response.text().replace(
+            '<input id="log-filename" name="log_filename" type="text" maxlength="255" placeholder="incident-404.log">',
+            "",
+        )
+        route.fulfill(response=response, body=html)
+
+    page.route("**/static/index.html", serve_older_page)
+    page.reload()
+    connect_dashboard(page)
+    assert page.locator("#log-filename").count() == 0
+    page.get_by_label("Incident description").fill("Synthetic incident")
+    page.get_by_role("button", name="Analyze incident").click()
+
+    page.get_by_text("Analysis complete. Review the suggestions before taking action.").wait_for()
+    request = next(request for request in backend["requests"] if request["method"] == "POST")
+    assert json.loads(request["body"]) == {"description": "Synthetic incident"}
+
+
 def test_dashboard_hides_actions_not_allowed_by_role(
     dashboard: tuple[Page, dict[str, object]],
 ) -> None:

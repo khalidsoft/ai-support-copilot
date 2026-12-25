@@ -107,6 +107,8 @@ async def add_request_id(request, call_next):
         response = locals().get("response")
         if response is not None:
             response.headers["X-Request-ID"] = request_id
+            if request.url.path == "/" or request.url.path.startswith("/static/"):
+                response.headers["Cache-Control"] = "no-cache"
 
 
 @lru_cache

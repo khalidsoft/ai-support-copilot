@@ -364,6 +364,7 @@ def test_dashboard_is_served_without_sign_in():
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-cache"
     assert "AI Support Copilot" in response.text
     assert 'id="analyze-form"' in response.text
     assert 'id="filter-search"' in response.text
@@ -385,6 +386,7 @@ def test_dashboard_assets_are_served(asset, content_type, expected_content):
 
     assert response.status_code == 200
     assert content_type in response.headers["content-type"]
+    assert response.headers["cache-control"] == "no-cache"
     assert expected_content in response.text
 
 
