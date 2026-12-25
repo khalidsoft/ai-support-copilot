@@ -284,6 +284,10 @@ h1 span {
   line-height: 1.5;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .connection-panel,
 .panel {
   border: 1px solid rgb(231 234 242 / 92%);
@@ -301,12 +305,6 @@ h1 span {
   padding: 20px 24px;
 }
 
-.connection-panel[hidden],
-.feedback[hidden],
-.analysis-result[hidden] {
-  display: none;
-}
-
 .connection-copy h2 {
   margin: 4px 0;
   font-size: 17px;
@@ -319,21 +317,25 @@ h1 span {
   font-size: 12px;
 }
 
-code {
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: #f0efff;
-  color: #4e46c2;
-  font-size: 11px;
+.role-summary,
+.identity-summary,
+.review-attribution {
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.token-form {
-  display: flex;
-  flex: 0 1 490px;
-  gap: 8px;
+.role-summary {
+  margin: 0;
+  text-align: right;
 }
 
-.token-form input,
+.identity-summary {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .history-controls input,
 .history-controls select,
 .review-form input,
@@ -345,11 +347,6 @@ code {
   border-radius: 8px;
   background: #fff;
   color: var(--ink);
-}
-
-.token-form input {
-  min-width: 100px;
-  flex: 1;
 }
 
 .workspace-grid {
@@ -435,7 +432,6 @@ textarea {
 }
 
 #incident-description::placeholder,
-.token-form input::placeholder,
 .review-form input::placeholder,
 .review-form textarea::placeholder {
   color: #a4adbd;
@@ -563,6 +559,35 @@ textarea {
 
 .knowledge-sources {
   margin-top: 14px;
+}
+
+.analysis-evidence {
+  margin-top: 14px;
+}
+
+.analysis-evidence h4 {
+  margin: 0 0 6px;
+  color: #303c55;
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.analysis-evidence ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.analysis-evidence li + li {
+  margin-top: 8px;
+}
+
+.analysis-evidence strong {
+  color: #303c55;
+  font-size: 11px;
+}
+
+.analysis-evidence p {
+  margin: 3px 0 0;
 }
 
 .knowledge-sources h4 {
@@ -1103,10 +1128,6 @@ textarea {
     padding: 18px;
   }
 
-  .token-form {
-    flex-basis: auto;
-  }
-
   .workspace-grid {
     grid-template-columns: 1fr;
   }
@@ -1161,7 +1182,8 @@ textarea {
     gap: 0;
   }
 
-  #settings-toggle {
+  #sign-in-button,
+  #sign-out-button {
     padding: 0 9px;
     font-size: 11px;
   }
@@ -1169,14 +1191,6 @@ textarea {
   h1 {
     font-size: 34px;
     letter-spacing: -1.7px;
-  }
-
-  .token-form {
-    flex-wrap: wrap;
-  }
-
-  .token-form input {
-    flex-basis: 100%;
   }
 
   .field-meta {

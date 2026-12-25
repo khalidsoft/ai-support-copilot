@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 IncidentStatus = Literal["new", "reviewing", "resolved", "closed"]
 IncidentSeverity = Literal["low", "medium", "high", "critical"]
@@ -25,6 +25,11 @@ class KnowledgeCitation(BaseModel):
     url: str = Field(pattern=r"^https://")
 
 
+class IncidentEvidence(BaseModel):
+    source_name: str = Field(min_length=1, max_length=200)
+    excerpt: str = Field(min_length=1, max_length=600)
+
+
 class IncidentAnalysis(BaseModel):
     category: IncidentCategory
     severity: IncidentSeverity
@@ -32,12 +37,14 @@ class IncidentAnalysis(BaseModel):
     potential_causes: list[str] = Field(default_factory=list)
     troubleshooting_steps: list[str] = Field(default_factory=list)
     knowledge_sources: list[KnowledgeCitation] = Field(default_factory=list)
+    evidence: list[IncidentEvidence] = Field(default_factory=list, max_length=6)
     requires_human_review: bool = True
 
 
 class ReviewHistoryEntry(BaseModel):
     status: IncidentStatus
     reviewer: str | None = None
+    reviewer_id: str | None = None
     notes: str | None = None
     changed_at: datetime
 
@@ -49,7 +56,10 @@ class IncidentRecord(BaseModel):
     analysis: IncidentAnalysis
     created_at: datetime
     status: IncidentStatus = "new"
+    created_by_id: str | None = None
+    created_by_name: str | None = None
     reviewer: str | None = None
+    reviewer_id: str | None = None
     review_notes: str | None = None
     updated_at: datetime | None = None
     resolved_at: datetime | None = None
@@ -57,6 +67,7 @@ class IncidentRecord(BaseModel):
 
 
 class IncidentReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     status: IncidentStatus
-    reviewer: str = Field(min_length=1, max_length=200)
     notes: str | None = Field(default=None, max_length=10_000)

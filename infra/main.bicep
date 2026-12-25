@@ -9,8 +9,13 @@ param registryUsername string
 param registryPassword string
 @secure()
 param openAiApiKey string = ''
+param entraTenantId string
+param entraClientId string
 @secure()
-param apiAuthToken string
+param entraClientSecret string
+param entraRedirectUri string
+@secure()
+param sessionSecret string
 param openAiModel string = 'gpt-4.1-mini'
 param cosmosAccountName string = 'aisupport-${uniqueString(resourceGroup().id)}'
 
@@ -104,8 +109,12 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
           value: openAiApiKey
         }
         {
-          name: 'api-auth-token'
-          value: apiAuthToken
+          name: 'entra-client-secret'
+          value: entraClientSecret
+        }
+        {
+          name: 'session-secret'
+          value: sessionSecret
         }
         {
           name: 'cosmos-key'
@@ -132,8 +141,28 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               value: openAiModel
             }
             {
-              name: 'API_AUTH_TOKEN'
-              secretRef: 'api-auth-token'
+              name: 'ENTRA_TENANT_ID'
+              value: entraTenantId
+            }
+            {
+              name: 'ENTRA_CLIENT_ID'
+              value: entraClientId
+            }
+            {
+              name: 'ENTRA_CLIENT_SECRET'
+              secretRef: 'entra-client-secret'
+            }
+            {
+              name: 'ENTRA_REDIRECT_URI'
+              value: entraRedirectUri
+            }
+            {
+              name: 'SESSION_SECRET'
+              secretRef: 'session-secret'
+            }
+            {
+              name: 'SESSION_COOKIE_SECURE'
+              value: 'true'
             }
             {
               name: 'RATE_LIMIT_REQUESTS'

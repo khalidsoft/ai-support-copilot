@@ -8,7 +8,7 @@
 
 ## 1. Executive overview
 
-AI Support Copilot is a Python 3 web API built with FastAPI. It retrieves relevant guidance from a small local troubleshooting catalog, asks the OpenAI Responses API for a structured cited triage, persists the description and result, and returns JSON. Retrieval uses keyword overlap and priority terms, not embeddings. Review endpoints let an authenticated caller track human review status. SQLite is the local default; PostgreSQL and Azure Cosmos DB implementations can be selected by configuration.
+AI Support Copilot is a Python 3 web API built with FastAPI. It authenticates users with Microsoft Entra ID, authorizes requests through Admin/Analyst/Reviewer app roles, retrieves relevant guidance from a small local troubleshooting catalog, asks the OpenAI Responses API for a structured cited triage, and persists the incident and actor attribution. Retrieval uses keyword overlap and priority terms, not embeddings. SQLite is the local default; PostgreSQL and Azure Cosmos DB implementations can be selected by configuration.
 
 This is a backend/API project with a small same-origin browser dashboard served by FastAPI. It uses plain HTML, CSS, and JavaScript; there is no separate frontend runtime or build step. FastAPI also serves interactive OpenAPI documentation at `/docs`.
 
@@ -16,28 +16,30 @@ This is a backend/API project with a small same-origin browser dashboard served 
 
 | Layer | Responsibility | Main file |
 |---|---|---|
-| HTTP/API | Routes, request IDs, authentication, rate limiting, exception-to-HTTP mapping | [`app/main.py`](../app/main.py) |
+| HTTP/API | Routes, request IDs, Entra sign-in, role authorization, CSRF, rate limiting, exception mapping | [`app/main.py`](../app/main.py), [`app/auth.py`](../app/auth.py) |
 | Validation/contracts | Pydantic request, response, persistence, and review-history models | [`app/models.py`](../app/models.py) |
 | AI integration | Curated keyword retrieval, prompt grounding, citation validation, and asynchronous OpenAI structured-output call | [`app/incident_service.py`](../app/incident_service.py), [`app/knowledge_base.py`](../app/knowledge_base.py) |
 | Troubleshooting knowledge | Curated diagnostic guidance and canonical source URLs | [`data/troubleshooting_knowledge.json`](../data/troubleshooting_knowledge.json) |
 | Persistence | SQLite, PostgreSQL, and Cosmos DB implementations plus backend selection | [`app/database.py`](../app/database.py) |
-| Configuration | Environment and `.env` settings | [`app/settings.py`](../app/settings.py) |
-| Request throttling | In-process sliding-window rate limiter | [`app/rate_limit.py`](../app/rate_limit.py) |
-| Browser dashboard | Incident analysis, history filters, review updates, CSV export | [`app/static/`](../app/static/) |
+| Configuration | Entra, session, environment, and `.env` settings | [`app/settings.py`](../app/settings.py) |
+| Request throttling | Per-user in-process sliding-window rate limiter | [`app/rate_limit.py`](../app/rate_limit.py) |
+| Browser dashboard | Entra sign-in, role-aware incident analysis, history filters, review updates, CSV export | [`app/static/`](../app/static/) |
 | Deployment | Azure Container Apps, Cosmos DB, managed environment | [`infra/main.bicep`](../infra/main.bicep) |
 | Verification | FastAPI TestClient and Chromium dashboard tests with mocked API and temporary SQLite | [`tests/`](../tests/) |
 
 ### Architecture at a glance
 
 ```text
-Caller
-  │ HTTP + X-API-Key (except public GET /health)
+User
+  │ Microsoft Entra OpenID Connect sign-in
+  ▼
+Signed HTTP-only session cookie + CSRF token
   ▼
 Browser dashboard at /
   ▼
 FastAPI middleware: request ID + timing + safe request log
   ▼
-Route dependencies: Settings → API-key check → rate-limit check (analyze only)
+Route dependencies: session authentication → Entra app-role authorization → CSRF/rate-limit checks
   ▼
 Pydantic request validation
   ▼
@@ -61,7 +63,7 @@ The app is a single deployable service. The storage classes share a similar purp
 1. A caller sends `POST /api/incidents/analyze` with a JSON `description`.
 2. The middleware accepts a supplied `X-Request-ID` or creates a UUID, records a start time, and stores the ID on the request.
 3. FastAPI validates the JSON against `IncidentRequest`; descriptions must contain 1–10,000 characters.
-4. Route dependencies verify the configured application token and enforce the per-process request limit.
+4. Route dependencies validate the signed session, require the Analyst or Admin role, check the CSRF token, and enforce the per-process per-user request limit.
 5. `IncidentAnalyzer` retrieves up to three relevant entries from the local curated knowledge file using keyword and priority-term overlap. The LLM receives the retrieved guidance and returns source IDs with its structured assessment.
 6. The analyzer accepts only IDs from the retrieved entries, attaches their canonical titles and HTTPS URLs, forces human review, and returns the assessment.
 7. The API layer saves the input and analysis using the middleware request ID as the incident's `request_id`.
@@ -71,7 +73,7 @@ If AI analysis fails, the route maps known AI/validation failures to HTTP 502 an
 
 ### 2.2 List incidents
 
-`GET /api/incidents` requires `X-API-Key`. The route passes optional `status`, `severity`, case-insensitive substring `search`, and inclusive UTC creation-date bounds (`created_from`, `created_to`, in `YYYY-MM-DD` form) to the selected store. Matching is applied before counting and paging. If both date bounds are provided, `created_from` must not be later than `created_to`. The default page size is 100 (preserving the earlier list cap); clients can request a smaller page with `page` and `page_size`.
+`GET /api/incidents` requires a signed session and one of the Admin, Analyst, or Reviewer app roles. The route passes optional `status`, `severity`, case-insensitive substring `search`, and inclusive UTC creation-date bounds (`created_from`, `created_to`, in `YYYY-MM-DD` form) to the selected store. Matching is applied before counting and paging. If both date bounds are provided, `created_from` must not be later than `created_to`. The default page size is 100 (preserving the earlier list cap); clients can request a smaller page with `page` and `page_size`.
 
 The response remains a JSON array for client compatibility. Pagination details are provided in `X-Total-Count`, `X-Total-Pages`, `X-Page`, and `X-Page-Size` headers. Filtered queue metrics for all matching records—not just the current page—are provided in `X-Needs-Review-Count` and `X-High-Severity-Count`. A page beyond the end returns an empty array with the same matching-result metadata.
 
@@ -81,7 +83,7 @@ The response remains a JSON array for client compatibility. Pagination details a
 
 ### 2.4 Update human review
 
-`PATCH /api/incidents/{request_id}/review` requires `X-API-Key`. FastAPI validates the requested status, reviewer, and optional notes. The store updates the current review fields and appends a timestamped history entry. `resolved_at` is set for `resolved` or `closed` and cleared for other statuses in SQLite/PostgreSQL. Cosmos DB only sets it for resolved/closed updates; it does not clear an existing value when reopened.
+`PATCH /api/incidents/{request_id}/review` requires a signed session, the Reviewer or Admin app role, and a CSRF token. The request contains status and optional notes; reviewer name and Entra object ID are derived from the validated session, so a caller cannot forge attribution. The store updates current review fields and appends a timestamped history entry. `resolved_at` is set for `resolved` or `closed` and cleared for other statuses in SQLite/PostgreSQL. Cosmos DB only sets it for resolved/closed updates; it does not clear an existing value when reopened.
 
 ### 2.5 Export incident CSV
 
@@ -92,23 +94,28 @@ The dashboard's CSV export requests every page matching the current search and f
 
 | Method and path | Authentication | Request | Success response | Notable errors |
 |---|---|---|---|---|
-| `GET /` | None | None | Dashboard HTML | Serves the browser UI; API actions from the page still require `X-API-Key` |
+| `GET /` | None | None | Dashboard HTML | Serves the browser UI; protected API actions require a signed session |
 | `GET /health` | None | None | `{"status":"ok"}` plus request ID | Does not check OpenAI or database readiness |
-| `POST /api/incidents/analyze` | `X-API-Key`; rate-limited | `{"description":"..."}` | `IncidentAnalysis` JSON plus request ID | 401 missing token, 403 wrong token, 422 invalid body, 429 limited, 502 known AI failures |
-| `GET /api/incidents` | `X-API-Key` | Optional `status`, `severity`, `search` (up to 200 chars), `created_from`, `created_to` (inclusive UTC dates), `page` (1+), `page_size` (1–100) | Array of `IncidentRecord`; pagination and filtered queue-metric headers described above | 401/403; invalid enum, date-range, or pagination values are rejected |
-| `PATCH /api/incidents/{request_id}/review` | `X-API-Key` | `IncidentReviewRequest` JSON | Updated `IncidentRecord` | 401/403, 404 unknown incident, 422 invalid body |
+| `GET /auth/login` | None | None | Redirect to tenant-specific Entra sign-in | 503 if Entra configuration is incomplete |
+| `GET /auth/callback` | Entra authorization response | OAuth authorization code/state | Redirect to `/` and set signed session cookie | 401 if state, token, or tenant validation fails |
+| `GET /auth/me` | Signed session cookie | None | User ID, display name, email, roles, and CSRF token | 401 if not signed in or session is invalid |
+| `POST /auth/logout` | Signed session cookie + CSRF | `X-CSRF-Token` header | 204; clears the application session | 401/403 |
+| `POST /api/incidents/analyze` | Analyst/Admin session + CSRF; rate-limited per user | `{"description":"..."}` | `IncidentAnalysis` JSON plus request ID | 401 not signed in, 403 role/CSRF denied, 422 invalid body, 429 limited, 502 known AI failures |
+| `GET /api/incidents` | Admin/Analyst/Reviewer session | Optional `status`, `severity`, `search` (up to 200 chars), `created_from`, `created_to` (inclusive UTC dates), `page` (1+), `page_size` (1–100) | Array of `IncidentRecord`; pagination and filtered queue-metric headers described above | 401/403; invalid enum, date-range, or pagination values are rejected |
+| `PATCH /api/incidents/{request_id}/review` | Reviewer/Admin session + CSRF | Status and optional notes | Updated `IncidentRecord` with server-derived reviewer identity | 401/403, 404 unknown incident, 422 invalid body |
 
 OpenAPI schema and Swagger UI are generated by FastAPI at `/openapi.json` and `/docs`.
 
-The browser dashboard is served at `/`; its JavaScript calls these same-origin API endpoints and does not embed credentials. The caller enters the server's application token. The frontend keeps the token in `sessionStorage` for the current browser tab, attaches it as `X-API-Key`, and removes it when cleared or when the API rejects it. If browser session storage is disabled, the token remains in page memory only. `sessionStorage` is not an XSS boundary; scripts executing in this origin could access it. Untrusted server-provided text is rendered with DOM `textContent` rather than interpreted as markup.
+The browser dashboard is served at `/`; its JavaScript uses the signed, HTTP-only `SameSite=Lax` session cookie automatically and keeps the CSRF token in memory only. The session contains minimal validated identity claims and app roles, not Entra access or ID tokens. State-changing calls include `X-CSRF-Token`; untrusted server-provided text is rendered with DOM `textContent` rather than interpreted as markup.
 
 ### Authentication and throttling details
 
-- The application token is read from `API_AUTH_TOKEN` / `api_auth_token` and sent by clients in `X-API-Key`.
-- A missing configured token or the known example placeholder disables protected operations with HTTP 503; a missing request header is 401; a non-matching token is 403.
-- Token comparison uses `hmac.compare_digest`.
+- Authlib performs the tenant-specific OpenID Connect authorization-code flow and validates the returned ID-token claims. The callback also verifies the `tid` tenant claim before creating a session.
+- Admin can analyze, view, and review; Analyst can analyze and view; Reviewer can view and review. Role values must be assigned as Entra application roles and appear in the validated `roles` claim.
+- The signed session cookie is HTTP-only, SameSite=Lax, and eight hours long. `SESSION_COOKIE_SECURE=true` is required for HTTPS deployments. If `SESSION_SECRET` is omitted, a random process-local key is generated with a warning; sessions will be invalidated at restart, so deployments must provide a stable secret.
+- Mutating routes require a CSRF token stored in the signed session and supplied in `X-CSRF-Token`; the comparison is constant-time.
 - Only the analyze route has the rate-limit dependency. Listing and review are authenticated but not rate-limited by this mechanism.
-- Rate-limit counters are stored in process memory, keyed by SHA-256 of the token, and protected by a thread lock. They reset when the process restarts and are not shared across Azure replicas.
+- Rate-limit counters are stored in process memory, keyed by SHA-256 of the Entra object ID, and protected by a thread lock. They reset when the process restarts and are not shared across Azure replicas.
 - A successful health response only confirms the HTTP application is responding; it does not prove dependencies are reachable.
 
 ## 4. Data contracts and persistence
@@ -121,9 +128,9 @@ The browser dashboard is served at `/`; its JavaScript calls these same-origin A
 | `IncidentSeverity` | Literal values: `low`, `medium`, `high`, `critical` |
 | `IncidentRequest` | `description`: string, 1–10,000 characters |
 | `IncidentAnalysis` | `category` in application/database/network/authentication/performance/other; severity; non-empty summary; cause and troubleshooting string arrays defaulting to empty; human-review flag defaults true |
-| `ReviewHistoryEntry` | Status, optional reviewer and notes, timestamp |
-| `IncidentRecord` | ID, request ID, description, nested analysis, creation time, current review fields, update/resolution times, review-history array |
-| `IncidentReviewRequest` | Required status and reviewer (1–200 characters); optional notes (up to 10,000 characters) |
+| `ReviewHistoryEntry` | Status, optional reviewer display name and Entra object ID, notes, timestamp |
+| `IncidentRecord` | ID, request ID, description, nested analysis, creation time and creator identity, current review fields and reviewer identity, update/resolution times, review-history array |
+| `IncidentReviewRequest` | Required status; optional notes (up to 10,000 characters). Reviewer identity is not client-supplied. |
 
 ### Logical incident record
 
@@ -136,17 +143,18 @@ IncidentRecord
 ├── description        caller-provided incident text
 ├── analysis           structured AI response
 ├── created_at         creation timestamp
+├── created_by_id/name Entra object ID and display name of analyst
 ├── status             new → reviewing → resolved/closed (transitions are not enforced)
-├── reviewer
+├── reviewer/id        reviewer display name and Entra object ID
 ├── review_notes
 ├── updated_at
 ├── resolved_at
-└── review_history[]   status/reviewer/notes/changed_at entries
+└── review_history[]   status/reviewer/id/notes/changed_at entries
 ```
 
-- **SQLite:** `incidents` table; analysis and history are JSON text. Startup creates the table and applies additive column migrations.
-- **PostgreSQL:** `incidents` table; analysis/history use `JSONB`, time fields use `TIMESTAMPTZ`, ID is `BIGSERIAL`.
-- **Cosmos DB:** one JSON document per incident; `/request_id` is the partition key and the document `id` is also `request_id`. `record_id` is a generated nanosecond timestamp used to populate the API model's numeric `id`.
+- **SQLite:** `incidents` table; analysis and history are JSON text. Startup creates the table and applies additive column migrations, including nullable identity fields for existing records.
+- **PostgreSQL:** `incidents` table; analysis/history use `JSONB`, time fields use `TIMESTAMPTZ`, ID is `BIGSERIAL`; startup adds nullable identity columns.
+- **Cosmos DB:** one JSON document per incident; `/request_id` is the partition key and the document `id` is also `request_id`. `record_id` is a generated nanosecond timestamp used to populate the API model's numeric `id`; identity fields are optional for older documents.
 - The Azure Bicep template configures a 30-day default TTL for Cosmos items. Application-created documents do not set their own TTL, so the container default applies.
 
 ### Store selection order
@@ -168,7 +176,12 @@ This ordering matters: Cosmos settings override PostgreSQL settings if both are 
 |---|---|
 | `OPENAI_API_KEY` | Empty by default; required for real analysis |
 | `OPENAI_MODEL` | `gpt-4.1-mini` |
-| `API_AUTH_TOKEN` | Empty; must be set for protected API routes |
+| `ENTRA_TENANT_ID` | Required for Entra sign-in; tenant-specific issuer |
+| `ENTRA_CLIENT_ID` | Entra app registration client ID |
+| `ENTRA_CLIENT_SECRET` | Entra app registration secret; keep out of source control |
+| `ENTRA_REDIRECT_URI` | Exact registered callback URL, e.g. `http://127.0.0.1:8000/auth/callback` |
+| `SESSION_SECRET` | Stable random signing key; if empty, app creates a process-local key and logs a warning |
+| `SESSION_COOKIE_SECURE` | `false` for local HTTP; set `true` for HTTPS |
 | `RATE_LIMIT_REQUESTS` | 10 requests |
 | `RATE_LIMIT_WINDOW_SECONDS` | 60-second sliding window |
 | `DATABASE_PATH` | `data/incidents.db` |
@@ -185,82 +198,85 @@ The Bicep template provisions:
 1. A serverless Azure Cosmos DB account, SQL database, and `incidents` container.
 2. An Azure Container Apps managed environment.
 3. A public-ingress Container App that runs the supplied image on port 8000.
-4. Container App secrets for registry password, OpenAI key, application token, and Cosmos key.
+4. Container App secrets for registry password, OpenAI key, Entra client secret, session signing key, and Cosmos key.
 5. Application environment values pointing the app at Cosmos DB.
 
 The template's Container App has 0.5 CPU, 1 GiB memory, 0–3 replicas, and external ingress. A minimum of zero permits scale-to-zero behavior. The template outputs the HTTPS Container App URL. The Container App uses Cosmos DB rather than the local SQLite file because its Cosmos endpoint/key environment values are populated.
 
-The template accepts image and registry parameters, but does not create an Azure Container Registry or build/push the image. Those are deployment prerequisites handled separately. It also creates a public endpoint; a valid API token is therefore important, and this template by itself should not be mistaken for a complete production security configuration.
+The template accepts Entra tenant/client IDs, client secret, callback URI, and session key. Register the exact HTTPS callback URI before deployment and define/assign the three app roles in Entra. The template accepts image and registry parameters, but does not create an Azure Container Registry or build/push the image. It also creates a public endpoint; review network restrictions, secret rotation, and production security requirements before broad use.
 
 ## 7. Source-code walkthrough (line-oriented)
 
 Each subsection below explains the complete authored code file by related line ranges. Imports and module-level initialization are included so the map is useful when reading the source from top to bottom.
 
-### [`app/main.py`](../app/main.py) — HTTP composition and routes (186 lines)
+### [`app/auth.py`](../app/auth.py) — Microsoft Entra identity and authorization
 
-| Lines | What the code does |
+| Area | What the code does |
 |---|---|
-| 1–34 | Imports FastAPI, static-file response support, OpenAI error types, Pydantic validation, truststore, application components, and settings. `inject_into_ssl()` installs the system trust store into SSL handling. Creates the FastAPI app and mounts frontend assets from `app/static`; creates the API-key header parser and logger; adds a stream handler only if one is not already attached. |
-| 36–64 | `add_request_id` middleware preserves an inbound `X-Request-ID` or creates a UUID, saves it on request state, and measures elapsed time. It logs a JSON event in `finally`, marking unhandled exceptions as status 500. When a response exists, it adds the request ID header. It deliberately omits request body and headers from logs. |
-| 66–70 | `get_settings()` is an `lru_cache`-backed factory; settings are loaded once per process. |
-| 72–76 | `get_analyzer()` lazily constructs and caches `IncidentAnalyzer` from the configured OpenAI key and model. |
-| 78–80 | `get_incident_store()` lazily chooses and caches the configured storage adapter. |
-| 82–92 | `require_api_key()` rejects missing/unusable server token configuration with 503, missing client header with 401, and invalid token with 403. Uses constant-time comparison for the supplied token. |
-| 94–112 | `enforce_rate_limit()` calls the shared in-memory limiter using configured request/window values. If limited, raises 429 with a `Retry-After` header. The route determines where this dependency is applied. |
-| 115–117 | Public `GET /` serves the dashboard HTML document. |
-| 120–123 | Public `GET /health` returns the fixed status object. It does not probe downstream services. |
-| 125–154 | `POST /api/incidents/analyze` declares the `IncidentAnalysis` response contract, authentication/rate-limit dependencies, and injected analyzer/store. It calls AI, saves the result with the request ID and original description, and returns the structured analysis. Specific OpenAI/Pydantic/runtime failures become HTTP 502 with user-safe details. |
-| 157–180 | Authenticated `GET /api/incidents` validates search and pagination inputs, delegates all filters and page offsets to the selected store, and sets pagination metadata headers. `IncidentStatus`/`IncidentSeverity` type aliases drive filter validation. |
-| 170–186 | Authenticated review PATCH route validates the review body, calls `update_review`, translates missing incidents (and Cosmos SDK exceptions whose class name contains `NotFound`) to 404, and re-raises other failures. |
+| OpenID Connect client | Creates a tenant-specific Authlib client from the Entra tenant, client ID, and client secret. |
+| Session identity | Converts validated claims into a minimal user identity containing Entra object ID, display name, email, and app roles. The callback rejects invalid profiles and the API checks the signed session on every protected request. |
+| Authorization | `require_roles()` enforces Admin, Analyst, and Reviewer permissions; `require_csrf_token()` uses a constant-time comparison for state-changing requests. |
+
+### [`app/main.py`](../app/main.py) — HTTP composition and routes
+
+| Area | What the code does |
+|---|---|
+| Initialization and middleware | Loads settings, installs truststore, mounts static assets, configures signed HTTP-only session middleware, and logs request IDs/timing without request bodies or headers. An unset session secret triggers a warning and a random process-local key. |
+| Entra routes | `/auth/login` begins tenant-specific OIDC; `/auth/callback` verifies tenant and creates the minimal session; `/auth/me` returns the current identity and CSRF token; `/auth/logout` clears the session with CSRF protection. |
+| Dependency factories | Cached factories provide settings, the analyzer, and the configured store. |
+| Rate limiting | The analyze route applies the process-local sliding-window limit keyed by Entra object ID. |
+| Analyze route | Requires Analyst/Admin plus CSRF, analyzes and saves the description with server-derived creator identity, and maps known OpenAI/Pydantic/runtime failures to safe HTTP errors. |
+| List route | Requires any assigned app role, validates filters/pagination, delegates to the selected store, and emits pagination/metric headers. |
+| Review route | Requires Reviewer/Admin plus CSRF, derives reviewer name/ID from the validated session, persists status/history, and translates missing incidents to 404. |
 
 ### [`app/static/index.html`](../app/static/index.html), [`app/static/styles.css`](../app/static/styles.css), and [`app/static/app.js`](../app/static/app.js) — browser dashboard
 
-- `index.html` supplies the semantic page structure: connection settings, incident-description form, assessment result region, queue metrics, search, status/severity and UTC date filters, CSV export, pagination controls, incident cards, and review controls. Labels and live feedback regions support keyboard and assistive-technology use.
-- `styles.css` provides the responsive desktop/mobile layout, queue search/pagination, status/severity styles, and focus states. It has no CSS framework or external font/image requests.
-- `app.js` keeps the API token in tab-scoped `sessionStorage` (with an in-memory fallback), calls the same-origin API, displays API errors, submits descriptions, renders assessment and history, applies search/status/severity/date filters, saves human review updates, and exports all matching incidents as CSV. It constructs dynamic content with DOM APIs and `textContent` so incident text is not parsed as HTML.
+- `index.html` supplies the semantic page structure: Entra sign-in state, incident-description form, assessment results, queue metrics, filters, CSV export, incident cards, and review controls. Labels and live feedback regions support keyboard and assistive-technology use.
+- `styles.css` provides the responsive desktop/mobile layout, role-aware display, queue search/pagination, status/severity styles, and focus states. It has no CSS framework or external font/image requests.
+- `app.js` fetches the signed-in identity, keeps only the CSRF token in memory, sends same-origin cookie-authenticated requests, hides actions not granted by the user's app roles, attributes incidents to their creator/reviewer, and exports matching incidents as CSV. Dynamic content uses DOM APIs and `textContent`.
 
 | File and lines | What the code does |
 |---|---|
 | `index.html` 1–12 | Declares the document language, encoding, viewport, description, page title, stylesheet, and deferred JavaScript. |
-| `index.html` 14–41 | Builds the top navigation, API connection toggle, page introduction, and human-review notice. |
-| `index.html` 43–55 | Defines the initially hidden API-token panel and form. |
+| `index.html` 14–41 | Builds the top navigation, sign-in/sign-out controls, page introduction, and human-review notice. |
+| `index.html` 43–55 | Defines the initially hidden Entra sign-in panel and role guidance. |
 | `index.html` 57–83 | Defines the incident description input, length limit/count, submit action, feedback region, and structured analysis result container. |
 | `index.html` 85–116 | Defines matching incident totals and filtered, all-match review/severity metrics. |
-| `index.html` 118–171 | Defines incident search, status/severity/date filters, refresh and CSV export controls, dynamic incident list, and pagination controls. |
+| `index.html` 118–171 | Defines the role-protected history section, search/status/severity/date filters, refresh and CSV export controls, incident list, and pagination. |
 | `index.html` 173–179 | Renders the footer and closes the document. |
 | `styles.css` 1–184 | Defines the color/type tokens, reset, app shell, navigation, buttons, and focus/hover states. |
-| `styles.css` 186–353 | Styles the hero, connection panel, token entry, and primary workspace columns. |
+| `styles.css` 186–353 | Styles the hero, sign-in state, identity summary, and primary workspace columns. |
 | `styles.css` 354–498 | Styles form controls, feedback messages, and the AI assessment result. |
 | `styles.css` 500–628 | Styles assessment lists, queue statistics, and overview notes. |
 | `styles.css` 630–797 | Styles history heading, filters, incident cards, status and severity badges. |
 | `styles.css` 799–973 | Styles incident details, review history/form, empty state, footer, and screen-reader-only text. |
 | `styles.css` 975–1045 | At widths up to 760px, stacks main panels and adapts history/review controls for tablets and phones. |
 | `styles.css` 1047–1108 | At widths up to 440px, tightens spacing and stacks forms/details for narrow phones. |
-| `app.js` 1–51 | Resolves page elements, defines page sizes and CSV fields, and loads the tab-scoped API token with an in-memory fallback. |
-| `app.js` 53–97 | Implements live feedback, busy buttons, token storage, and synchronized connection-panel accessibility state. |
+| `app.js` 1–51 | Resolves page elements, defines page sizes/CSV fields, and tracks the current identity and CSRF token in memory. |
+| `app.js` 53–97 | Provides live feedback, busy buttons, role checks, and role-aware sign-in/workspace visibility. |
 | `app.js` 99–141 | Provides safe DOM construction, badges, date formatting, and list-section rendering. |
 | `app.js` 143–183 | Renders the latest structured AI assessment and the audit history for an incident. |
-| `app.js` 185–226 | Builds a validated review form and binds its submission to the selected incident. |
+| `app.js` 185–226 | Builds a review form without caller-editable reviewer identity and binds it to the selected incident. |
 | `app.js` 227–258 | Builds each incident card, including description, category, severity, status, causes, checks, review history, and update controls. |
 | `app.js` 260–302 | Renders empty states, updates queue metrics and pagination controls, and validates pagination metadata headers. |
 | `app.js` 293–326 | Validates pagination metadata and builds shared search, status, severity, and UTC date-filter parameters. |
 | `app.js` 327–412 | Safely encodes CSV cells and exports all matching API pages with progress and error feedback. |
-| `app.js` 413–458 | Performs authenticated same-origin JSON requests and translates authentication, server-configuration, and rate-limit errors into user-readable feedback. |
+| `app.js` 413–458 | Performs session-cookie authenticated same-origin JSON requests, adds CSRF headers to mutations, and translates auth/role/config/rate-limit errors into user-readable feedback. |
 | `app.js` 459–514 | Loads server-side search/filter/page results, reads pagination headers, renders page metadata, and handles loading/error states. |
 | `app.js` 515–546 | Validates and sends human-review changes, then refreshes the list. |
 | `app.js` 547–584 | Submits incident analysis, renders its result, updates the character count, and restores button state. |
-| `app.js` 585–666 | Handles token save/clear, settings visibility, empty-state connection, refresh/export/filter/pagination events, and initial page setup. |
+| `app.js` 585–710 | Handles Entra redirect/logout, refresh/export/filter/pagination events, and identity/session initialization. |
 
-### [`app/models.py`](../app/models.py) — validation and API/persistence shapes (54 lines)
+### [`app/models.py`](../app/models.py) — validation and API/persistence shapes
 
 | Lines | What the code does |
 |---|---|
 | 1–8 | Imports `datetime`, `Literal`, and Pydantic `BaseModel`/`Field`; defines closed sets of valid review statuses and severities. |
 | 10–12 | `IncidentRequest`: validates the caller's description length. |
 | 14–28 | `IncidentAnalysis`: restricts category and severity; requires a non-empty summary; provides empty-list defaults for causes and steps; defaults human review to true. |
-| 30–35 | `ReviewHistoryEntry`: one audit-history event with status, optional reviewer/notes, and timestamp. |
-| 37–49 | `IncidentRecord`: complete persisted/API record with nested analysis, current review state, timestamps, and history. |
-| 51–54 | `IncidentReviewRequest`: required valid status and reviewer, plus bounded optional notes. |
+| 30–35 | `ReviewHistoryEntry`: one audit-history event with status, optional reviewer display name/object ID and notes, and timestamp. |
+| 37–49 | `IncidentRecord`: complete persisted/API record with nested analysis, creator and reviewer identities, current review state, timestamps, and history. |
+| 51–54 | `IncidentReviewRequest`: required valid status and bounded optional notes; caller-supplied reviewer identity is not accepted. |
 
 ### [`app/incident_service.py`](../app/incident_service.py) — OpenAI adapter (36 lines)
 
@@ -304,7 +320,7 @@ Each subsection below explains the complete authored code file by related line r
 | Lines | What the code does |
 |---|---|
 | 1–8 | Imports a default dictionary of timestamp queues, SHA-256, monotonic clock, and a lock. Creates shared in-process state. |
-| 11–32 | `check_rate_limit()` returns zero for invalid configuration; hashes the API token rather than using it as a dictionary key; removes timestamps outside the window; returns remaining wait seconds when at capacity; otherwise records this request and allows it. The lock protects concurrent updates inside one process. |
+| 11–32 | `check_rate_limit()` returns zero for invalid configuration; hashes the Entra object ID rather than using it as a dictionary key; removes timestamps outside the window; returns remaining wait seconds when at capacity; otherwise records this request and allows it. The lock protects concurrent updates inside one process. |
 | 35–37 | `reset_rate_limits()` clears shared state under the same lock, principally useful for tests. |
 
 ### [`app/settings.py`](../app/settings.py) — runtime settings (22 lines)
@@ -312,7 +328,7 @@ Each subsection below explains the complete authored code file by related line r
 | Lines | What the code does |
 |---|---|
 | 1 | Imports Pydantic Settings types. |
-| 4–19 | Declares all OpenAI, API-auth, rate-limit, SQLite, PostgreSQL, and Cosmos configuration fields with defaults. |
+| 4–19 | Declares OpenAI, Entra, session, rate-limit, SQLite, PostgreSQL, and Cosmos configuration fields with defaults. |
 | 21–22 | Configures `.env` loading and ignores unrecognized environment variables. |
 
 ### [`app/__init__.py`](../app/__init__.py) — package marker (0 lines)
@@ -325,9 +341,9 @@ The suite uses FastAPI's in-process `TestClient`; it does not start a network se
 
 | Lines | What the code does |
 |---|---|
-| 1–19 | Imports test utilities, app dependencies, models, and rate-limit reset helper; constructs the client and a fixed test-only token. |
+| 1–19 | Imports test utilities, app dependencies, models, and rate-limit reset helper; constructs the client and a test-only Entra identity. |
 | 21–29 | Autouse fixture clears dependency overrides and rate limits, creates a temporary SQLite store for each test, installs the store override, then cleans up overrides/counters. |
-| 31–36 | `configure_authentication()` overrides settings with a test API token and a small request limit. |
+| 31–36 | `configure_authentication()` overrides the authenticated-user dependency and CSRF check with a test identity and small request limit. |
 | 38–42 | Confirms health returns HTTP 200 and the expected JSON. |
 | 44–67 | Confirms the public dashboard and its CSS/JavaScript assets are served without API authentication. |
 | 69–72 | Confirms health responses have a request ID. |
@@ -342,8 +358,7 @@ The suite uses FastAPI's in-process `TestClient`; it does not start a network se
 | 335–371 | Checks PostgreSQL's parameterized filters, search pattern, count query, and offset/limit query. |
 | 372–412 | Checks Cosmos' filtered count query and cross-partition paginated search query. |
 | 307–315 | Confirms an empty description fails Pydantic request validation with HTTP 422. |
-| 317–324 | Confirms a missing API token returns HTTP 401. |
-| 326–334 | Confirms a wrong API token returns HTTP 403. |
+| Auth tests | Confirm missing sessions and incorrect roles are rejected, CSRF is validated, callback tenant claims are checked, and session identity is exposed safely. |
 | 336–359 | Confirms the configured limit allows two analyze requests and rejects the third with HTTP 429 and a numeric `Retry-After`. |
 | 361–405 | Seeds an incident, applies review updates, verifies status/timestamp/history, checks filtering, and confirms an unknown incident returns HTTP 404. |
 
@@ -351,7 +366,7 @@ The suite uses FastAPI's in-process `TestClient`; it does not start a network se
 
 | Lines | What the code does |
 |---|---|
-| 1–15 | Targets a resource group and declares location, app/image/registry parameters, secure registry/OpenAI/API-token values, model, and a generated Cosmos account name. |
+| 1–19 | Targets a resource group and declares location, app/image/registry parameters, secure registry/OpenAI/Entra/session values, model, and a generated Cosmos account name. |
 | 17–39 | Defines a Cosmos DB account using the serverless capability, session consistency, and one configured region. |
 | 41–49 | Creates the SQL database. |
 | 51–66 | Creates the `incidents` container with `/request_id` hash partition key and a 2,592,000-second (30-day) default TTL. |
@@ -377,15 +392,10 @@ The suite uses FastAPI's in-process `TestClient`; it does not start a network se
 | Lines | Dependency purpose |
 |---|---|
 | 1 | FastAPI web framework. |
-| 2 | OpenAI Python SDK. |
-| 3 | Pydantic Settings for environment configuration. |
-| 4 | `.env` file parsing support. |
-| 5 | Uvicorn ASGI server and standard extras. |
-| 6 | HTTPX, used by FastAPI's TestClient stack. |
-| 7 | Pytest test runner. |
-| 8 | System certificate-store integration. |
-| 9 | Psycopg 3 PostgreSQL driver with binary distribution. |
-| 10 | Azure Cosmos DB SDK. |
+| 2 | Authlib OpenID Connect client. |
+| 3 | `itsdangerous`, required by Starlette signed session cookies. |
+| 4 | OpenAI Python SDK. |
+| 5–14 | Pydantic Settings, dotenv, Uvicorn, HTTPX, pytest, Playwright, truststore, PostgreSQL, and Cosmos DB dependencies. |
 
 The manifest uses version ranges rather than pinning a full lockfile.
 
@@ -393,9 +403,8 @@ The manifest uses version ranges rather than pinning a full lockfile.
 
 | Lines | What the code/config does |
 |---|---|
-| 1–4 | Shows OpenAI model, placeholder API token, and request/window rate defaults. It does not contain `OPENAI_API_KEY`. |
-| 5–10 | Documents SQLite path and PostgreSQL host/user/password/database variables; database credentials are blank placeholders. |
-| 11–13 | Documents Cosmos endpoint/key placeholders and default database/container names. |
+| 1–9 | Shows OpenAI model, Entra app/client settings, redirect URI, session settings, and rate defaults. It contains no secrets. |
+| 10–18 | Documents SQLite/PostgreSQL and Cosmos settings with blank credential placeholders. |
 
 Do not copy a real credential into this tracked template.
 
@@ -434,16 +443,15 @@ Do not copy a real credential into this tracked template.
 | 153–164 | Portfolio roadmap and suggested evaluation metrics. |
 | 166–177 | GitHub publishing guidance. |
 
-**Documentation drift to know about:** README lines 127–137 state that the service has no authentication or rate limiting and does not store incidents. Those statements do not describe the current implementation: the protected routes require an API token, analyze requests are rate-limited, and analyze results are persisted using the selected store. The health endpoint is public, and the health check does not test dependency connectivity. Read the source and this specification as authoritative until the README is updated.
-
 ## 8. Operational and implementation boundaries
 
 - **AI output is advisory:** output is model-generated, root cause is expressly unconfirmed, and the service forces human review true.
 - **Incident text goes to the AI provider:** callers should use synthetic or otherwise approved data and avoid sending sensitive customer details unless the applicable privacy controls permit it.
 - **Dashboard implementation:** `/` serves `app/static/index.html`; `/static/styles.css` and `/static/app.js` provide responsive styling and same-origin API interactions. No frontend packages or build tooling are required.
-- **No retrieval/citations:** sample incidents are not used in inference; no vector search or knowledge-base citations exist in this implementation.
+- **Retrieval boundary:** troubleshooting citations come from a small keyword-matched curated catalog; there is no vector search or semantic evaluation.
 - **Rate limit scope:** process-local counters do not provide a coordinated limit across multiple Container App replicas.
-- **Authentication scope:** a shared static API token is used; there are no users, roles, or per-incident authorization rules.
+- **Authentication boundary:** user sign-in and app roles are provided by Entra; this application does not provision users or assign directory roles. Entra app roles must be configured and assigned by an administrator.
+- **Session boundary:** session cookies are signed, not encrypted. Only minimal identity claims are stored in the cookie; a stable `SESSION_SECRET` and HTTPS-only cookies are required in production.
 - **No explicit state-machine validation:** status values are constrained, but transition order (for example `new` directly to `closed`) is not enforced.
 - **Backend differences:** Cosmos list reads all query results before slicing to the limit; list filters occur in the API process. SQLite, PostgreSQL, and Cosmos use different ID and timestamp representations.
 - **Deployment inputs:** the Bicep template expects an existing container image and registry details. It provisions the application/database resources but does not build the image or create the registry.
@@ -457,7 +465,7 @@ From the repository root in PowerShell:
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The automated tests use fake analyzer results and a temporary SQLite database, so they do not call OpenAI or require a real API token. To exercise a real AI request, run the app with a valid `OPENAI_API_KEY` and a private `API_AUTH_TOKEN`, then use `http://127.0.0.1:8000/docs`. Real AI requests may incur API charges.
+The automated tests use fake analyzer results, a test Entra identity, and a temporary SQLite database, so they do not call OpenAI or require a real tenant. To test sign-in end to end, configure the Entra app registration and redirect URI in `.env`, then open `http://127.0.0.1:8000/`. Real AI requests require a valid `OPENAI_API_KEY` and may incur API charges.
 
 ## 10. Glossary
 

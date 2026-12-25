@@ -9,14 +9,14 @@ _lock = Lock()
 
 
 def check_rate_limit(
-    api_key: str,
+    identity: str,
     maximum_requests: int,
     window_seconds: int,
 ) -> int | None:
     if maximum_requests <= 0 or window_seconds <= 0:
         return 0
 
-    key = sha256(api_key.encode("utf-8")).hexdigest()
+    key = sha256(identity.encode("utf-8")).hexdigest()
     now = monotonic()
 
     with _lock:

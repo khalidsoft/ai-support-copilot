@@ -18,9 +18,9 @@
         </a>
         <div class="topbar-right">
           <span class="environment-pill"><span class="pulse-dot"></span> Incident workspace</span>
-          <button class="button button-quiet button-small" id="settings-toggle" type="button" aria-expanded="false" aria-controls="connection-panel">
-            <span aria-hidden="true">⚙</span> API connection
-          </button>
+          <span class="identity-summary" id="identity-summary" hidden></span>
+          <button class="button button-primary button-small" id="sign-in-button" type="button">Sign in</button>
+          <button class="button button-quiet button-small" id="sign-out-button" type="button" hidden>Sign out</button>
         </div>
       </header>
 
@@ -42,19 +42,14 @@
 
         <section class="connection-panel" id="connection-panel" aria-labelledby="connection-title" hidden>
           <div class="connection-copy">
-            <span class="section-kicker">Secure connection</span>
-            <h2 id="connection-title">Connect to your API</h2>
-            <p>Enter the <code>API_AUTH_TOKEN</code> configured for this service. It stays in this browser tab and is sent only to this app.</p>
+            <span class="section-kicker">Secure access</span>
+            <h2 id="connection-title">Sign in to your workspace</h2>
+            <p id="auth-message">Use your organization account to access incident tools.</p>
           </div>
-          <form id="token-form" class="token-form">
-            <label class="sr-only" for="api-token">API token</label>
-            <input id="api-token" name="token" type="password" placeholder="Paste your API token" autocomplete="off" required>
-            <button class="button button-primary" type="submit">Save token</button>
-            <button class="button button-quiet" id="clear-token" type="button">Clear</button>
-          </form>
+          <p class="role-summary" id="role-summary"></p>
         </section>
 
-        <section class="workspace-grid" aria-label="Incident tools">
+        <section class="workspace-grid" id="workspace-grid" aria-label="Incident tools" hidden>
           <article class="panel analyze-panel">
             <div class="panel-heading">
               <div>
@@ -110,12 +105,12 @@
             </div>
             <div class="overview-footnote">
               <span class="overview-footnote-icon" aria-hidden="true">i</span>
-              <p>Queue metrics reflect all incidents matching the current search and filters. Connect with your API token to view your queue.</p>
+              <p>Queue metrics reflect all incidents matching the current search and filters.</p>
             </div>
           </aside>
         </section>
 
-        <section class="history-section" aria-labelledby="history-title">
+        <section class="history-section" id="history-section" aria-labelledby="history-title" hidden>
           <div class="history-heading">
             <div>
               <span class="section-kicker">Incident management</span>
@@ -156,8 +151,7 @@
             <div class="empty-state">
               <span class="empty-icon" aria-hidden="true">⌁</span>
               <h3>Your incident queue is ready</h3>
-              <p>Connect your API token to load incidents, or submit a description to start a new analysis.</p>
-              <button class="button button-outline" id="connect-from-empty" type="button">Connect API</button>
+              <p>No incidents have been submitted yet. Analyze an incident to start the review queue.</p>
             </div>
           </div>
           <nav class="pagination-controls" id="pagination-controls" aria-label="Incident pages" hidden>

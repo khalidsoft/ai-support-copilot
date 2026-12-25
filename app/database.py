@@ -60,7 +60,10 @@ class IncidentStore:
             }
             migrations = {
                 "status": "ALTER TABLE incidents ADD COLUMN status TEXT NOT NULL DEFAULT 'new'",
+                "created_by_id": "ALTER TABLE incidents ADD COLUMN created_by_id TEXT",
+                "created_by_name": "ALTER TABLE incidents ADD COLUMN created_by_name TEXT",
                 "reviewer": "ALTER TABLE incidents ADD COLUMN reviewer TEXT",
+                "reviewer_id": "ALTER TABLE incidents ADD COLUMN reviewer_id TEXT",
                 "review_notes": "ALTER TABLE incidents ADD COLUMN review_notes TEXT",
                 "updated_at": "ALTER TABLE incidents ADD COLUMN updated_at TEXT",
                 "resolved_at": "ALTER TABLE incidents ADD COLUMN resolved_at TEXT",
@@ -70,14 +73,23 @@ class IncidentStore:
                 if column not in columns:
                     connection.execute(statement)
 
-    def save(self, request_id: str, description: str, analysis: IncidentAnalysis) -> IncidentRecord:
+    def save(
+        self,
+        request_id: str,
+        description: str,
+        analysis: IncidentAnalysis,
+        created_by_id: str | None = None,
+        created_by_name: str | None = None,
+    ) -> IncidentRecord:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO incidents (request_id, description, analysis, created_at)
-                VALUES (?, ?, ?, datetime('now'))
+                INSERT INTO incidents (
+                    request_id, description, analysis, created_at, created_by_id, created_by_name
+                )
+                VALUES (?, ?, ?, datetime('now'), ?, ?)
                 """,
-                (request_id, description, analysis.model_dump_json()),
+                (request_id, description, analysis.model_dump_json(), created_by_id, created_by_name),
             )
             row = connection.execute(
                 "SELECT * FROM incidents WHERE id = ?",
@@ -138,7 +150,12 @@ class IncidentStore:
             conditions.append("date(created_at) <= ?")
             parameters.append(created_to.isoformat())
 
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        # Build WHERE clause only if conditions exist; prevents invalid SQL syntax
+        if conditions:
+            where_clause = " WHERE " + " AND ".join(conditions)
+        else:
+            where_clause = ""
+
         count_query = (
             "SELECT COUNT(*), "
             "COALESCE(SUM(CASE WHEN status IN ('new', 'reviewing') THEN 1 ELSE 0 END), 0), "
@@ -162,14 +179,21 @@ class IncidentStore:
         )
         return [self._to_record(row) for row in rows], metrics
 
-    def update_review(self, request_id: str, review: IncidentReviewRequest) -> IncidentRecord:
+    def update_review(
+        self,
+        request_id: str,
+        review: IncidentReviewRequest,
+        reviewer_id: str | None = None,
+        reviewer_name: str | None = None,
+    ) -> IncidentRecord:
         current = self.get_by_request_id(request_id)
         changed_at = datetime.now(timezone.utc).isoformat()
         history = [entry.model_dump(mode="json") for entry in current.review_history]
         history.append(
             ReviewHistoryEntry(
                 status=review.status,
-                reviewer=review.reviewer,
+                reviewer=reviewer_name,
+                reviewer_id=reviewer_id,
                 notes=review.notes,
                 changed_at=changed_at,
             ).model_dump(mode="json")
@@ -179,13 +203,14 @@ class IncidentStore:
             cursor = connection.execute(
                 """
                 UPDATE incidents
-                SET status = ?, reviewer = ?, review_notes = ?, updated_at = ?,
+                SET status = ?, reviewer = ?, reviewer_id = ?, review_notes = ?, updated_at = ?,
                 resolved_at = ?, review_history = ?
                 WHERE request_id = ?
                 """,
                 (
                     review.status,
-                    review.reviewer,
+                    reviewer_name,
+                    reviewer_id,
                     review.notes,
                     changed_at,
                     resolved_at,
@@ -216,7 +241,10 @@ class IncidentStore:
             analysis=IncidentAnalysis.model_validate_json(row["analysis"]),
             created_at=row["created_at"],
             status=row["status"],
+            created_by_id=row["created_by_id"],
+            created_by_name=row["created_by_name"],
             reviewer=row["reviewer"],
+            reviewer_id=row["reviewer_id"],
             review_notes=row["review_notes"],
             updated_at=row["updated_at"],
             resolved_at=row["resolved_at"],
@@ -254,7 +282,10 @@ class PostgreSQLIncidentStore:
             connection.execute(
                 """
                 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';
+                ALTER TABLE incidents ADD COLUMN IF NOT EXISTS created_by_id TEXT;
+                ALTER TABLE incidents ADD COLUMN IF NOT EXISTS created_by_name TEXT;
                 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS reviewer TEXT;
+                ALTER TABLE incidents ADD COLUMN IF NOT EXISTS reviewer_id TEXT;
                 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS review_notes TEXT;
                 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
                 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
@@ -262,16 +293,32 @@ class PostgreSQLIncidentStore:
                 """
             )
 
-    def save(self, request_id: str, description: str, analysis: IncidentAnalysis) -> IncidentRecord:
+    def save(
+        self,
+        request_id: str,
+        description: str,
+        analysis: IncidentAnalysis,
+        created_by_id: str | None = None,
+        created_by_name: str | None = None,
+    ) -> IncidentRecord:
         with psycopg.connect(**self._connection_kwargs) as connection:
             row = connection.execute(
                 """
-                INSERT INTO incidents (request_id, description, analysis)
-                VALUES (%s, %s, %s::jsonb)
-                RETURNING id, request_id, description, analysis, created_at, status, reviewer,
+                INSERT INTO incidents (
+                    request_id, description, analysis, created_by_id, created_by_name
+                )
+                VALUES (%s, %s, %s::jsonb, %s, %s)
+                RETURNING id, request_id, description, analysis, created_at, status,
+                          created_by_id, created_by_name, reviewer, reviewer_id,
                           review_notes, updated_at, resolved_at, review_history
                 """,
-                (request_id, description, analysis.model_dump_json()),
+                (
+                    request_id,
+                    description,
+                    analysis.model_dump_json(),
+                    created_by_id,
+                    created_by_name,
+                ),
             ).fetchone()
         if row is None:
             raise RuntimeError("PostgreSQL incident insertion returned no row")
@@ -328,7 +375,8 @@ class PostgreSQLIncidentStore:
             + where_clause
         )
         query = """
-            SELECT id, request_id, description, analysis, created_at, status, reviewer,
+            SELECT id, request_id, description, analysis, created_at, status,
+                   created_by_id, created_by_name, reviewer, reviewer_id,
                    review_notes, updated_at, resolved_at, review_history
             FROM incidents
         """ + where_clause + " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s"
@@ -344,14 +392,21 @@ class PostgreSQLIncidentStore:
         )
         return [self._to_record(row) for row in rows], metrics
 
-    def update_review(self, request_id: str, review: IncidentReviewRequest) -> IncidentRecord:
+    def update_review(
+        self,
+        request_id: str,
+        review: IncidentReviewRequest,
+        reviewer_id: str | None = None,
+        reviewer_name: str | None = None,
+    ) -> IncidentRecord:
         changed_at = datetime.now(timezone.utc)
         current = self.get_by_request_id(request_id)
         history = [entry.model_dump(mode="json") for entry in current.review_history]
         history.append(
             ReviewHistoryEntry(
                 status=review.status,
-                reviewer=review.reviewer,
+                reviewer=reviewer_name,
+                reviewer_id=reviewer_id,
                 notes=review.notes,
                 changed_at=changed_at,
             ).model_dump(mode="json")
@@ -361,14 +416,23 @@ class PostgreSQLIncidentStore:
             row = connection.execute(
                 """
                 UPDATE incidents
-                SET status = %s, reviewer = %s, review_notes = %s, updated_at = %s,
+                SET status = %s, reviewer = %s, reviewer_id = %s, review_notes = %s, updated_at = %s,
                     resolved_at = %s, review_history = %s::jsonb
                 WHERE request_id = %s
-                RETURNING id, request_id, description, analysis, created_at, status, reviewer,
+                RETURNING id, request_id, description, analysis, created_at, status,
+                          created_by_id, created_by_name, reviewer, reviewer_id,
                           review_notes, updated_at, resolved_at, review_history
                 """,
-                (review.status, review.reviewer, review.notes, changed_at, resolved_at,
-                 json.dumps(history), request_id),
+                (
+                    review.status,
+                    reviewer_name,
+                    reviewer_id,
+                    review.notes,
+                    changed_at,
+                    resolved_at,
+                    json.dumps(history),
+                    request_id,
+                ),
             ).fetchone()
         if row is None:
             raise LookupError(f"Incident {request_id} was not found")
@@ -378,7 +442,8 @@ class PostgreSQLIncidentStore:
         with psycopg.connect(**self._connection_kwargs) as connection:
             row = connection.execute(
                 """
-                SELECT id, request_id, description, analysis, created_at, status, reviewer,
+                SELECT id, request_id, description, analysis, created_at, status,
+                       created_by_id, created_by_name, reviewer, reviewer_id,
                        review_notes, updated_at, resolved_at, review_history
                 FROM incidents
                 WHERE request_id = %s
@@ -402,13 +467,16 @@ class PostgreSQLIncidentStore:
             analysis=analysis,
             created_at=row[4],
             status=row[5],
-            reviewer=row[6],
-            review_notes=row[7],
-            updated_at=row[8],
-            resolved_at=row[9],
+            created_by_id=row[6],
+            created_by_name=row[7],
+            reviewer=row[8],
+            reviewer_id=row[9],
+            review_notes=row[10],
+            updated_at=row[11],
+            resolved_at=row[12],
             review_history=[
                 ReviewHistoryEntry.model_validate(entry)
-                for entry in (row[10] if isinstance(row[10], list) else json.loads(row[10]))
+                for entry in (row[13] if isinstance(row[13], list) else json.loads(row[13]))
             ] if len(row) > 10 else [],
         )
 
@@ -422,7 +490,14 @@ class CosmosIncidentStore:
             partition_key=PartitionKey(path="/request_id"),
         )
 
-    def save(self, request_id: str, description: str, analysis: IncidentAnalysis) -> IncidentRecord:
+    def save(
+        self,
+        request_id: str,
+        description: str,
+        analysis: IncidentAnalysis,
+        created_by_id: str | None = None,
+        created_by_name: str | None = None,
+    ) -> IncidentRecord:
         from time import time_ns
         from datetime import datetime, timezone
 
@@ -434,7 +509,10 @@ class CosmosIncidentStore:
             "analysis": analysis.model_dump(mode="json"),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "new",
+            "created_by_id": created_by_id,
+            "created_by_name": created_by_name,
             "reviewer": None,
+            "reviewer_id": None,
             "review_notes": None,
             "updated_at": None,
             "resolved_at": None,
@@ -535,20 +613,28 @@ class CosmosIncidentStore:
         )
         return [self._to_record(document) for document in documents], metrics
 
-    def update_review(self, request_id: str, review: IncidentReviewRequest) -> IncidentRecord:
+    def update_review(
+        self,
+        request_id: str,
+        review: IncidentReviewRequest,
+        reviewer_id: str | None = None,
+        reviewer_name: str | None = None,
+    ) -> IncidentRecord:
         document = self._container.read_item(item=request_id, partition_key=request_id)
         changed_at = datetime.now(timezone.utc).isoformat()
         history = document.get("review_history", [])
         history.append(
             {
                 "status": review.status,
-                "reviewer": review.reviewer,
+                "reviewer": reviewer_name,
+                "reviewer_id": reviewer_id,
                 "notes": review.notes,
                 "changed_at": changed_at,
             }
         )
         document["status"] = review.status
-        document["reviewer"] = review.reviewer
+        document["reviewer"] = reviewer_name
+        document["reviewer_id"] = reviewer_id
         document["review_notes"] = review.notes
         document["updated_at"] = changed_at
         document["review_history"] = history
@@ -565,7 +651,10 @@ class CosmosIncidentStore:
             analysis=IncidentAnalysis.model_validate(document["analysis"]),
             created_at=document["created_at"],
             status=document.get("status", "new"),
+            created_by_id=document.get("created_by_id"),
+            created_by_name=document.get("created_by_name"),
             reviewer=document.get("reviewer"),
+            reviewer_id=document.get("reviewer_id"),
             review_notes=document.get("review_notes"),
             updated_at=document.get("updated_at"),
             resolved_at=document.get("resolved_at"),

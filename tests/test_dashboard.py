@@ -13,7 +13,7 @@ from playwright.sync_api import Browser, Page, Route, sync_playwright
 
 
 APP_DIRECTORY = Path(__file__).parents[1] / "app"
-TEST_API_TOKEN = "dashboard-test-token"
+TEST_CSRF_TOKEN = "dashboard-csrf-token"
 
 
 class QuietStaticHandler(SimpleHTTPRequestHandler):
@@ -44,7 +44,10 @@ def create_incident(
         },
         "created_at": created_at,
         "status": status,
+        "created_by_id": "entra-user",
+        "created_by_name": "Dashboard Analyst",
         "reviewer": None,
+        "reviewer_id": None,
         "review_notes": None,
         "updated_at": None,
         "resolved_at": None,
@@ -140,6 +143,12 @@ def fulfill_api_request(route: Route, backend: dict[str, object]) -> None:
                     "url": "https://docs.oracle.com/en/error-help/db/ora-12170/",
                 }
             ],
+            "evidence": [
+                {
+                    "source_name": "orders-api.log",
+                    "excerpt": "Synthetic ORA-12170 database connection timeout.",
+                }
+            ],
             "requires_human_review": True,
         }
         backend["records"].insert(
@@ -168,14 +177,16 @@ def fulfill_api_request(route: Route, backend: dict[str, object]) -> None:
         review = json.loads(request.post_data or "{}")
         record.update(
             status=review["status"],
-            reviewer=review["reviewer"],
+            reviewer="Dashboard Analyst",
+            reviewer_id="entra-user",
             review_notes=review.get("notes"),
             updated_at="2026-11-10T12:00:00Z",
         )
         record["review_history"].append(
             {
                 "status": review["status"],
-                "reviewer": review["reviewer"],
+                "reviewer": "Dashboard Analyst",
+                "reviewer_id": "entra-user",
                 "notes": review.get("notes"),
                 "changed_at": "2026-11-10T12:00:00Z",
             }
@@ -184,6 +195,42 @@ def fulfill_api_request(route: Route, backend: dict[str, object]) -> None:
         return
 
     route.fulfill(status=404, json={"detail": "Unexpected test API request"})
+
+
+def fulfill_auth_request(route: Route, backend: dict[str, object]) -> None:
+    request = route.request
+    backend["requests"].append(
+        {
+            "method": request.method,
+            "url": request.url,
+            "headers": request.headers,
+            "body": request.post_data,
+        }
+    )
+    if not backend["authenticated"]:
+        route.fulfill(status=401, json={"detail": "Sign-in is required"})
+        return
+    route.fulfill(
+        json={
+            "object_id": "entra-user",
+            "display_name": "Dashboard Analyst",
+            "email": "analyst@example.test",
+            "roles": backend["roles"],
+            "csrf_token": TEST_CSRF_TOKEN,
+        }
+    )
+
+
+def fulfill_logout_request(route: Route, backend: dict[str, object]) -> None:
+    backend["requests"].append(
+        {
+            "method": route.request.method,
+            "url": route.request.url,
+            "headers": route.request.headers,
+            "body": route.request.post_data,
+        }
+    )
+    route.fulfill(status=204)
 
 
 @pytest.fixture(scope="session")
@@ -217,7 +264,11 @@ def dashboard(browser: Browser, dashboard_url: str) -> Iterator[tuple[Page, dict
     backend: dict[str, object] = {
         "records": [],
         "requests": [],
+        "authenticated": True,
+        "roles": ["Admin"],
     }
+    page.route("**/auth/me", lambda route: fulfill_auth_request(route, backend))
+    page.route("**/auth/logout", lambda route: fulfill_logout_request(route, backend))
     page.route("**/api/**", lambda route: fulfill_api_request(route, backend))
     page.goto(dashboard_url)
     try:
@@ -227,8 +278,7 @@ def dashboard(browser: Browser, dashboard_url: str) -> Iterator[tuple[Page, dict
 
 
 def connect_dashboard(page: Page) -> None:
-    page.get_by_label("API token").fill(TEST_API_TOKEN)
-    page.get_by_role("button", name="Save token").click()
+    page.locator("#identity-summary").wait_for(state="visible")
 
 
 def test_dashboard_token_search_filters_and_pagination(
@@ -265,11 +315,8 @@ def test_dashboard_token_search_filters_and_pagination(
     assert page.locator(".incident-card").count() == 1
     assert page.locator(".incident-title").inner_text() == "Incident 11 summary"
     assert page.locator("#pagination-page").inner_text() == "Page 1 of 1"
-    assert page.evaluate("sessionStorage.getItem('ai-support-copilot-api-token')") == TEST_API_TOKEN
-    assert all(
-        request["headers"].get("x-api-key") == TEST_API_TOKEN
-        for request in backend["requests"]
-    )
+    assert page.locator("#identity-summary").inner_text() == "Dashboard Analyst · Admin"
+    assert all("x-api-key" not in request["headers"] for request in backend["requests"])
 
     with page.expect_response(
         lambda response: "/api/incidents?" in response.url and "status=resolved" in response.url
@@ -307,12 +354,14 @@ def test_dashboard_analyzes_incident_and_saves_human_review(
     assert citation.inner_text() == "Oracle Database Error Help: ORA-12170"
     assert citation.get_attribute("href") == "https://docs.oracle.com/en/error-help/db/ora-12170/"
     assert citation.get_attribute("rel") == "noopener noreferrer"
+    evidence = page.locator(".analysis-evidence")
+    assert evidence.get_by_text("orders-api.log").is_visible()
+    assert evidence.get_by_text("Synthetic ORA-12170 database connection timeout.").is_visible()
     assert page.locator(".incident-card").count() == 1
     assert page.locator(".incident-description").inner_text() == description
 
     review_form = page.locator(".review-form")
     review_form.locator("select[name=status]").select_option("resolved")
-    review_form.locator("input[name=reviewer]").fill("Test reviewer")
     review_form.locator("textarea[name=notes]").fill("Synthetic issue verified.")
     review_form.get_by_role("button", name="Save review").click()
 
@@ -331,11 +380,67 @@ def test_dashboard_analyzes_incident_and_saves_human_review(
     assert json.loads(analysis_request["body"]) == {"description": description}
     assert json.loads(review_request["body"]) == {
         "status": "resolved",
-        "reviewer": "Test reviewer",
         "notes": "Synthetic issue verified.",
     }
-    assert analysis_request["headers"]["x-api-key"] == TEST_API_TOKEN
-    assert review_request["headers"]["x-api-key"] == TEST_API_TOKEN
+    assert analysis_request["headers"]["x-csrf-token"] == TEST_CSRF_TOKEN
+    assert review_request["headers"]["x-csrf-token"] == TEST_CSRF_TOKEN
+    assert page.get_by_text("Created by Dashboard Analyst").is_visible()
+    assert page.get_by_text("Last reviewed by Dashboard Analyst").is_visible()
+
+
+def test_dashboard_hides_actions_not_allowed_by_role(
+    dashboard: tuple[Page, dict[str, object]],
+) -> None:
+    page, backend = dashboard
+    backend["records"] = [create_incident(1)]
+    backend["roles"] = ["Reviewer"]
+    page.reload()
+
+    page.locator("#identity-summary").get_by_text("Reviewer").wait_for()
+    assert page.locator(".analyze-panel").is_hidden()
+    assert page.locator(".review-form").is_visible()
+
+    backend["roles"] = ["Analyst"]
+    page.reload()
+    page.locator("#identity-summary").get_by_text("Analyst").wait_for()
+    assert page.locator(".analyze-panel").is_visible()
+    assert page.locator(".review-form").count() == 0
+
+
+def test_dashboard_requires_sign_in_before_showing_incident_tools(
+    dashboard: tuple[Page, dict[str, object]],
+) -> None:
+    page, backend = dashboard
+    connect_dashboard(page)
+    page.wait_for_load_state("networkidle")
+    backend["authenticated"] = False
+    backend["requests"] = []
+    page.reload()
+
+    page.locator("#connection-panel").wait_for(state="visible")
+    assert page.locator("#workspace-grid").is_hidden()
+    assert page.get_by_role("button", name="Sign in").is_visible()
+    assert not any(
+        urlsplit(request["url"]).path == "/api/incidents"
+        for request in backend["requests"]
+    )
+
+
+def test_dashboard_sign_out_sends_csrf_token(
+    dashboard: tuple[Page, dict[str, object]],
+) -> None:
+    page, backend = dashboard
+    page.get_by_role("button", name="Sign out").click()
+
+    page.get_by_text("You have signed out.").wait_for()
+    logout_request = next(
+        request
+        for request in backend["requests"]
+        if urlsplit(request["url"]).path == "/auth/logout"
+    )
+    assert logout_request["method"] == "POST"
+    assert logout_request["headers"]["x-csrf-token"] == TEST_CSRF_TOKEN
+    assert page.locator("#workspace-grid").is_hidden()
 
 
 def test_dashboard_exports_all_matching_incidents_across_pages(
@@ -430,6 +535,6 @@ def test_dashboard_exports_all_matching_incidents_across_pages(
         and parse_qs(urlsplit(request["url"]).query)["search"] == ["Export batch"]
         and parse_qs(urlsplit(request["url"]).query)["created_from"] == ["2026-11-09"]
         and parse_qs(urlsplit(request["url"]).query)["created_to"] == ["2026-11-09"]
-        and request["headers"]["x-api-key"] == TEST_API_TOKEN
+        and "x-api-key" not in request["headers"]
         for request in export_requests
     )

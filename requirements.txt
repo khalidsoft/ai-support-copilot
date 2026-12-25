@@ -1,4 +1,6 @@
 fastapi>=0.115,<1
+authlib>=1.6,<2
+itsdangerous>=2.2,<3
 openai>=1.66,<2
 pydantic-settings>=2.8,<3
 python-dotenv>=1.0,<2

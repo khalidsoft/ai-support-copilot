@@ -1,0 +1,22 @@
+[
+  {
+    "source_name": "orders-api.log",
+    "message": "2025-02-10T10:15:32Z ERROR Oracle connection timed out with ORA-12170 while opening the order database session."
+  },
+  {
+    "source_name": "auth-service.log",
+    "message": "2025-02-11T08:42:09Z WARN SSO callback completed but the session cookie was missing on the next request."
+  },
+  {
+    "source_name": "reporting-service.log",
+    "message": "2025-02-12T14:03:51Z WARN Dashboard query duration exceeded 120 seconds during the peak reporting window."
+  },
+  {
+    "source_name": "payments-gateway.log",
+    "message": "2025-02-13T08:05:18Z ERROR Upstream payment connection reset before response headers were received."
+  },
+  {
+    "source_name": "job-worker.log",
+    "message": "2025-02-14T09:30:00Z WARN Queue polling returned no jobs for 30 minutes after worker deployment."
+  }
+]

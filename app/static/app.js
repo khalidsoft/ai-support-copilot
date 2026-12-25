@@ -1,4 +1,3 @@
-const TOKEN_STORAGE_KEY = "ai-support-copilot-api-token";
 const incidentList = document.querySelector("#incident-list");
 const historyFeedback = document.querySelector("#history-feedback");
 const analyzeFeedback = document.querySelector("#analyze-feedback");
@@ -6,10 +5,14 @@ const analysisResult = document.querySelector("#analysis-result");
 const analyzeForm = document.querySelector("#analyze-form");
 const descriptionInput = document.querySelector("#incident-description");
 const analyzeButton = document.querySelector("#analyze-button");
-const tokenInput = document.querySelector("#api-token");
-const tokenForm = document.querySelector("#token-form");
 const connectionPanel = document.querySelector("#connection-panel");
-const settingsToggle = document.querySelector("#settings-toggle");
+const authMessage = document.querySelector("#auth-message");
+const roleSummary = document.querySelector("#role-summary");
+const identitySummary = document.querySelector("#identity-summary");
+const signInButton = document.querySelector("#sign-in-button");
+const signOutButton = document.querySelector("#sign-out-button");
+const workspaceGrid = document.querySelector("#workspace-grid");
+const historySection = document.querySelector("#history-section");
 const refreshButton = document.querySelector("#refresh-button");
 const statusFilter = document.querySelector("#filter-status");
 const severityFilter = document.querySelector("#filter-severity");
@@ -23,7 +26,10 @@ const paginationPage = document.querySelector("#pagination-page");
 const previousPageButton = document.querySelector("#previous-page");
 const nextPageButton = document.querySelector("#next-page");
 
-let apiToken = "";
+let currentUser = null;
+let csrfToken = "";
+let authMode = "entra";
+let authError = "";
 let currentPage = 1;
 let totalPages = 0;
 let incidentLoadId = 0;
@@ -39,18 +45,13 @@ const EXPORT_FIELDS = [
   "category",
   "severity",
   "status",
+  "created_by_name",
   "reviewer",
   "review_notes",
   "created_at",
   "updated_at",
   "resolved_at",
 ];
-
-try {
-  apiToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
-} catch (error) {
-  console.warn("Session storage is unavailable; the API token will be kept only in memory.", error);
-}
 
 function setFeedback(element, message, isError = false) {
   element.textContent = message;
@@ -80,22 +81,37 @@ function setButtonBusy(button, busy, busyText) {
   button.disabled = busy;
 }
 
-function setToken(token) {
-  apiToken = token.trim();
-  try {
-    if (apiToken) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, apiToken);
-    } else {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch (error) {
-    console.warn("Could not save the API token in session storage; it remains in memory for this page.", error);
-  }
+function hasRole(...roles) {
+  return Boolean(currentUser && roles.some((role) => currentUser.roles.includes(role)));
 }
 
-function setConnectionPanelVisible(visible) {
-  connectionPanel.hidden = !visible;
-  settingsToggle.setAttribute("aria-expanded", String(visible));
+function updateAuthenticationUI() {
+  const localMode = authMode === "local";
+  const canView = hasRole("Admin", "Analyst", "Reviewer");
+  const canAnalyze = hasRole("Admin", "Analyst");
+  const canReview = hasRole("Admin", "Reviewer");
+
+  connectionPanel.hidden = canView;
+  workspaceGrid.hidden = !canView;
+  historySection.hidden = !canView;
+  analyzeForm.closest(".analyze-panel").hidden = !canAnalyze;
+  identitySummary.hidden = !currentUser;
+  identitySummary.textContent = currentUser
+    ? `${localMode ? "Local mode" : currentUser.display_name} · ${currentUser.roles.join(", ") || "No role"}`
+    : "";
+  signInButton.hidden = Boolean(currentUser) || localMode;
+  signOutButton.hidden = !currentUser || localMode;
+
+  if (!currentUser) {
+    authMessage.textContent = authError || "Sign in with your organization account to access incident tools.";
+    roleSummary.textContent = "";
+  } else if (!canView) {
+    authMessage.textContent = "Your account is signed in but has no incident workspace role.";
+    roleSummary.textContent = "Ask your Microsoft Entra administrator to assign Admin, Analyst, or Reviewer.";
+  } else {
+    connectionPanel.hidden = true;
+    roleSummary.textContent = "";
+  }
 }
 
 function makeElement(tag, className, text) {
@@ -160,8 +176,29 @@ function renderAnalysis(analysis) {
   addListSection(lists, "Potential causes", analysis.potential_causes);
   addListSection(lists, "Suggested checks", analysis.troubleshooting_steps);
   analysisResult.append(lists);
+  appendEvidence(analysisResult, analysis.evidence || []);
   appendKnowledgeSources(analysisResult, analysis.knowledge_sources || []);
   analysisResult.hidden = false;
+}
+
+function appendEvidence(parent, evidence) {
+  if (!evidence.length) {
+    return;
+  }
+
+  const section = makeElement("section", "analysis-evidence");
+  section.append(makeElement("h4", "", "Local evidence"));
+  const list = makeElement("ul");
+  for (const item of evidence) {
+    const entry = makeElement("li");
+    entry.append(
+      makeElement("strong", "", item.source_name),
+      makeElement("p", "", item.excerpt),
+    );
+    list.append(entry);
+  }
+  section.append(list);
+  parent.append(section);
 }
 
 function appendKnowledgeSources(parent, sources) {
@@ -219,15 +256,6 @@ function createReviewForm(record) {
   }
   statusLabel.append(statusSelect);
 
-  const reviewerLabel = makeElement("label", "", "Reviewer");
-  const reviewerInput = makeElement("input");
-  reviewerInput.name = "reviewer";
-  reviewerInput.required = true;
-  reviewerInput.maxLength = 200;
-  reviewerInput.placeholder = "Your name";
-  reviewerInput.value = record.reviewer || "";
-  reviewerLabel.append(reviewerInput);
-
   const notesLabel = makeElement("label", "", "Notes");
   const notesInput = makeElement("textarea", "review-notes");
   notesInput.name = "notes";
@@ -239,7 +267,7 @@ function createReviewForm(record) {
 
   const submit = makeElement("button", "button button-quiet review-submit", "Save review");
   submit.type = "submit";
-  form.append(statusLabel, reviewerLabel, notesLabel, submit);
+  form.append(statusLabel, notesLabel, submit);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     saveReview(record, form, submit);
@@ -266,6 +294,9 @@ function renderIncident(record) {
     makeElement("span", "meta-separator"),
     makeElement("time", "", formatDate(record.created_at)),
   );
+  if (record.created_by_name) {
+    meta.append(makeElement("span", "category-label", `Created by ${record.created_by_name}`));
+  }
   main.append(meta);
 
   const details = makeElement("div", "detail-grid");
@@ -276,7 +307,12 @@ function renderIncident(record) {
   appendReviewHistory(main, record.review_history || []);
 
   const review = makeElement("div", "incident-card-review");
-  review.append(createReviewForm(record));
+  if (record.reviewer) {
+    review.append(makeElement("p", "review-attribution", `Last reviewed by ${record.reviewer}`));
+  }
+  if (hasRole("Admin", "Reviewer")) {
+    review.append(createReviewForm(record));
+  }
   card.append(main, review);
   return card;
 }
@@ -433,10 +469,8 @@ async function exportIncidents() {
 }
 
 async function requestJson(path, options = {}) {
-  if (!apiToken) {
-    setConnectionPanelVisible(true);
-    tokenInput.focus();
-    throw new Error("Connect with your API token to continue.");
+  if (!currentUser) {
+    throw new Error("Sign in with your organization account to continue.");
   }
 
   let response;
@@ -445,8 +479,10 @@ async function requestJson(path, options = {}) {
       ...options,
       headers: {
         Accept: "application/json",
-        "X-API-Key": apiToken,
         ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.method === "POST" || options.method === "PATCH"
+          ? { "X-CSRF-Token": csrfToken }
+          : {}),
         ...options.headers,
       },
     });
@@ -462,13 +498,15 @@ async function requestJson(path, options = {}) {
     } catch {
       // Keep the HTTP status message when the server does not return JSON.
     }
-    if (response.status === 401 || response.status === 403) {
-      setToken("");
-      tokenInput.value = "";
-      setConnectionPanelVisible(true);
-      detail = "The API token was not accepted. Check it and try again.";
+    if (response.status === 401) {
+      currentUser = null;
+      csrfToken = "";
+      updateAuthenticationUI();
+      detail = "Your sign-in session expired. Sign in again to continue.";
+    } else if (response.status === 403) {
+      detail = "Your account is not authorized to perform this action.";
     } else if (response.status === 503) {
-      detail = "API authentication is not configured on the server.";
+      detail = "Microsoft Entra sign-in is not configured on the server.";
     } else if (response.status === 429) {
       const retryAfter = response.headers.get("Retry-After");
       detail = `Rate limit reached.${retryAfter ? ` Try again in ${retryAfter} seconds.` : ""}`;
@@ -479,7 +517,7 @@ async function requestJson(path, options = {}) {
 }
 
 async function loadIncidents() {
-  if (!apiToken) {
+  if (!currentUser || !hasRole("Admin", "Analyst", "Reviewer")) {
     return;
   }
   const loadId = ++incidentLoadId;
@@ -518,14 +556,14 @@ async function loadIncidents() {
       return;
     }
     setFeedback(historyFeedback, error.message, true);
-    if (!apiToken) {
+    if (!currentUser) {
       incidentLoadId += 1;
       currentPage = 1;
       totalPages = 0;
       refreshButton.disabled = false;
       paginationControls.hidden = true;
       updateStats();
-      renderEmptyState("Connect your API token to load the incident queue.");
+      renderEmptyState("Sign in with your organization account to load the incident queue.");
     }
   } finally {
     if (loadId === incidentLoadId) {
@@ -541,13 +579,8 @@ async function saveReview(record, form, submit) {
   const formData = new FormData(form);
   const payload = {
     status: formData.get("status"),
-    reviewer: String(formData.get("reviewer") || "").trim(),
     notes: String(formData.get("notes") || "").trim() || null,
   };
-  if (!payload.reviewer) {
-    form.elements.reviewer.focus();
-    return;
-  }
 
   updatingReview = true;
   submit.disabled = true;
@@ -604,45 +637,34 @@ function updateCharacterCount() {
     `${descriptionInput.value.length.toLocaleString()} / 10,000`;
 }
 
-tokenForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const token = tokenInput.value.trim();
-  if (!token) {
-    tokenInput.focus();
-    return;
-  }
-  setToken(token);
-  setConnectionPanelVisible(false);
-  await loadIncidents();
-  if (apiToken) {
-    setFeedback(historyFeedback, "API token saved for this browser tab.");
-  }
+signInButton.addEventListener("click", () => {
+  window.location.assign("/auth/login");
 });
 
-document.querySelector("#clear-token").addEventListener("click", () => {
-  setToken("");
-  tokenInput.value = "";
-  incidentLoadId += 1;
-  currentPage = 1;
-  totalPages = 0;
-  refreshButton.disabled = false;
-  paginationControls.hidden = true;
-  setConnectionPanelVisible(true);
-  updateStats();
-  renderEmptyState("Connect your API token to load the incident queue.");
-  setFeedback(historyFeedback, "API token cleared from this browser tab.");
-});
-
-settingsToggle.addEventListener("click", () => {
-  setConnectionPanelVisible(connectionPanel.hidden);
-  if (!connectionPanel.hidden) {
-    tokenInput.focus();
+signOutButton.addEventListener("click", async () => {
+  signOutButton.disabled = true;
+  try {
+    const response = await fetch("/auth/logout", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+    });
+    if (!response.ok) {
+      throw new Error("Could not sign out. Refresh the page and try again.");
+    }
+    currentUser = null;
+    csrfToken = "";
+    updateAuthenticationUI();
+    incidentLoadId += 1;
+    currentPage = 1;
+    totalPages = 0;
+    updateStats();
+    renderEmptyState("Sign in with your organization account to load incidents.");
+    authMessage.textContent = "You have signed out.";
+  } catch (error) {
+    setFeedback(historyFeedback, error.message, true);
+  } finally {
+    signOutButton.disabled = false;
   }
-});
-
-document.querySelector("#connect-from-empty").addEventListener("click", () => {
-  setConnectionPanelVisible(true);
-  tokenInput.focus();
 });
 
 refreshButton.addEventListener("click", loadIncidents);
@@ -684,10 +706,28 @@ nextPageButton.addEventListener("click", () => {
 });
 descriptionInput.addEventListener("input", updateCharacterCount);
 
-if (apiToken) {
-  setConnectionPanelVisible(false);
-  loadIncidents();
-} else {
-  setConnectionPanelVisible(true);
+async function initializeAuthentication() {
+  try {
+    const response = await fetch("/auth/me", { headers: { Accept: "application/json" } });
+    if (response.ok) {
+      const session = await response.json();
+      currentUser = session;
+      csrfToken = session.csrf_token;
+      authMode = session.auth_mode || "entra";
+    } else if (response.status !== 401) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail || `Sign-in service returned HTTP ${response.status}.`);
+    }
+  } catch (error) {
+    authError = error.message || "Could not reach the sign-in service.";
+  }
+  updateAuthenticationUI();
+  if (currentUser && hasRole("Admin", "Analyst", "Reviewer")) {
+    await loadIncidents();
+  } else {
+    renderEmptyState("Sign in with your organization account to load incidents.");
+  }
 }
+
 updateCharacterCount();
+void initializeAuthentication();
