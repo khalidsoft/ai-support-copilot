@@ -345,6 +345,7 @@ def test_dashboard_analyzes_incident_and_saves_human_review(
 
     description = "Synthetic database timeout after a deployment."
     page.get_by_label("Incident description").fill(description)
+    page.get_by_label("Optional log filename").fill("incident-404.log")
     page.get_by_role("button", name="Analyze incident").click()
 
     result = page.locator("#analysis-result")
@@ -377,7 +378,10 @@ def test_dashboard_analyzes_incident_and_saves_human_review(
         for request in backend["requests"]
         if request["method"] == "PATCH"
     )
-    assert json.loads(analysis_request["body"]) == {"description": description}
+    assert json.loads(analysis_request["body"]) == {
+        "description": description,
+        "log_filename": "incident-404.log",
+    }
     assert json.loads(review_request["body"]) == {
         "status": "resolved",
         "notes": "Synthetic issue verified.",

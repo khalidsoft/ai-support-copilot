@@ -10,6 +10,7 @@ The service asks an LLM for a structured incident analysis and lets the model de
 - `GET /health` — local health check
 - `data/troubleshooting_knowledge.json` — curated Oracle, PostgreSQL, OpenTelemetry, and OWASP guidance with source links
 - `data/sample_logs.json` — synthetic application log excerpts available to the local search tool
+- `data/logs/` — optional synthetic `.log` files an analyst can select for bounded local excerpt search
 - `GET /api/incidents` — role-protected incident history, with search, status/severity/date filters, pagination, and filtered queue metrics
 - `PATCH /api/incidents/{request_id}/review` — Reviewer/Admin-only human-review updates with trusted identity attribution
 - Microsoft Entra ID sign-in with Admin, Analyst, and Reviewer app roles; signed, HTTP-only sessions and CSRF protection
@@ -78,11 +79,12 @@ Check health: **http://127.0.0.1:8000/health**
 
 Open the dashboard at **http://127.0.0.1:8000/** and choose **Sign in**. Analysts and Admins can analyze incidents; Reviewers and Admins can update review status. Authenticated activity is attributed to the Entra user, not a caller-entered name. Use **Created from** and **Created through** to filter by an inclusive UTC date range; these filters also apply to queue totals and CSV exports. **Export CSV** downloads every incident matching the current search and filters across all pages.
 
-For API testing, sign in through the browser first so the same-origin session cookie is established, then use the dashboard or an HTTP client that preserves cookies and sends the CSRF token returned by `GET /auth/me`. The analysis API no longer accepts a shared `X-API-Key`. Example analysis request body:
+For API testing, sign in through the browser first so the same-origin session cookie is established, then use the dashboard or an HTTP client that preserves cookies and sends the CSRF token returned by `GET /auth/me`. The analysis API no longer accepts a shared `X-API-Key`. To search an optional log file, put an approved `.log` file directly under `data/logs` on the machine running the app and supply only its filename. Files are limited to 1 MB; paths, traversal, and non-`.log` extensions are rejected. The app reads the file locally and sends only short matching excerpts to the configured OpenAI API for analysis. Do not use real company logs or sensitive data without approval. Example analysis request body:
 
 ```json
 {
-  "description": "Our Java API returns HTTP 500 after deployment, and logs show Oracle connection timeouts. Users cannot process orders."
+  "description": "Our Java API returns HTTP 500 after deployment, and logs show Oracle connection timeouts. Users cannot process orders.",
+  "log_filename": "incident-404.log"
 }
 ```
 
@@ -147,7 +149,7 @@ For persistent local SQLite data, add `-v ai-support-data:/app/data` to the `doc
 
 ## How it works
 
-During analysis, the Responses API model may call `search_runbooks(query)` or `search_sample_logs(query)` when local evidence would help. The application validates each query, dispatches only these two read-only tools, and caps an investigation at three calls. Evidence comes only from the checked-in synthetic files; no real logs or external systems are searched.
+During analysis, the Responses API model may call `search_runbooks(query)` or `search_sample_logs(query)` when local evidence would help. The application validates each query, dispatches only these two read-only tools, and caps an investigation at three calls. Log search uses the checked-in synthetic sample data and, when selected, a `.log` file read locally from `data/logs`; only short matching excerpts are sent to the configured OpenAI API, and log contents are not saved or logged. File paths are relative to the machine running the app.
 
 ```text
 User / API Client
@@ -173,6 +175,7 @@ JSON response for human review
 - State-changing requests require a CSRF token. The dashboard keeps this short-lived token in memory and sends it only to same-origin API endpoints.
 - CSV exports are created in the browser and may contain incident descriptions, notes, or other sensitive details. Share and store exported files only in approved locations.
 - Incident descriptions are sent to the configured OpenAI API for analysis and are stored in the selected database. Do not send sensitive information unless you have approval and appropriate privacy controls.
+- When an analyst selects a log file, the app reads it from `data/logs` on the machine running the app and sends matching excerpts to the configured OpenAI API for analysis. Log contents are not stored in incident history or application logs; use approved synthetic or non-sensitive logs only.
 - The in-memory rate limit is not shared across multiple app processes or Azure replicas; it is not a distributed abuse-prevention control.
 - The `/health` endpoint does not verify OpenAI connectivity.
 - Responses may be inaccurate; severity and suspected causes require human verification.

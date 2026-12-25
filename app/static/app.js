@@ -4,6 +4,7 @@ const analyzeFeedback = document.querySelector("#analyze-feedback");
 const analysisResult = document.querySelector("#analysis-result");
 const analyzeForm = document.querySelector("#analyze-form");
 const descriptionInput = document.querySelector("#incident-description");
+const logFilenameInput = document.querySelector("#log-filename");
 const analyzeButton = document.querySelector("#analyze-button");
 const connectionPanel = document.querySelector("#connection-panel");
 const authMessage = document.querySelector("#auth-message");
@@ -605,6 +606,7 @@ analyzeForm.addEventListener("submit", async (event) => {
     return;
   }
   const description = descriptionInput.value.trim();
+  const logFilename = logFilenameInput.value.trim();
   if (!description) {
     descriptionInput.focus();
     return;
@@ -617,11 +619,15 @@ analyzeForm.addEventListener("submit", async (event) => {
   try {
     const response = await requestJson("/api/incidents/analyze", {
       method: "POST",
-      body: JSON.stringify({ description }),
+      body: JSON.stringify({
+        description,
+        ...(logFilename ? { log_filename: logFilename } : {}),
+      }),
     });
     renderAnalysis(await response.json());
     setFeedback(analyzeFeedback, "Analysis complete. Review the suggestions before taking action.");
     descriptionInput.value = "";
+    logFilenameInput.value = "";
     updateCharacterCount();
     await loadIncidents();
   } catch (error) {

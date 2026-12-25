@@ -17,6 +17,14 @@ IncidentCategory = Literal[
 
 class IncidentRequest(BaseModel):
     description: str = Field(min_length=1, max_length=10_000)
+    log_filename: str | None = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "Optional relative .log filename under data/logs on the app host. "
+            "Matching excerpts from this file are sent to the configured OpenAI API."
+        ),
+    )
 
 
 class KnowledgeCitation(BaseModel):

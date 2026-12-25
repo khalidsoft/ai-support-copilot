@@ -1,0 +1,2 @@
+2026-12-24T10:15:33Z ERROR service=SAP-Vertex route=/api/orders status=404 error="material lookup endpoint not found" request_id=synthetic-404
+2026-12-24T10:15:34Z INFO service=SAP-Vertex message="health check completed" status=200 request_id=synthetic-health

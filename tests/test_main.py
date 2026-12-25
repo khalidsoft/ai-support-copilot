@@ -14,9 +14,11 @@ from app import main as main_module
 from app.auth import create_session_claims
 from app.incident_service import IncidentAnalyzer
 from app.knowledge_base import KnowledgeBase
+import app.log_files as log_files_module
 from app.database import CosmosIncidentStore, IncidentStore, PostgreSQLIncidentStore
 from app.incident_service import IncidentAnalysisDraft
 from app.auth import AuthenticatedUser, get_current_user, require_csrf_token
+from app.log_files import LogFileError, SelectedLog, read_selected_log
 from app.main import app, get_analyzer, get_incident_store, get_settings
 from app.models import IncidentAnalysis, IncidentReviewRequest, KnowledgeCitation
 from app.rate_limit import reset_rate_limits
@@ -231,6 +233,106 @@ def test_agent_executes_at_most_three_tool_calls():
     ]
     assert len(outputs) == 4
     assert "three-tool-call limit" in json.loads(outputs[-1]["output"])["error"]
+
+
+def test_read_selected_log_reads_relative_log_file(tmp_path, monkeypatch):
+    logs_directory = tmp_path / "logs"
+    logs_directory.mkdir()
+    (logs_directory / "incident.log").write_text(
+        "synthetic SAP Vertex HTTP 404", encoding="utf-8"
+    )
+    monkeypatch.setattr(log_files_module, "LOGS_DIRECTORY", logs_directory)
+
+    selected_log = read_selected_log("incident.log")
+
+    assert selected_log == SelectedLog(
+        filename="incident.log",
+        contents="synthetic SAP Vertex HTTP 404",
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "file_contents", "expected_status"),
+    [
+        ("missing.log", None, 404),
+        ("../outside.log", None, 422),
+        ("incident.txt", None, 422),
+        ("oversized.log", b"x" * (1_048_576 + 1), 413),
+    ],
+    ids=["missing", "path-traversal", "unsupported-extension", "oversized"],
+)
+def test_read_selected_log_rejects_invalid_files(
+    tmp_path,
+    monkeypatch,
+    filename,
+    file_contents,
+    expected_status,
+):
+    logs_directory = tmp_path / "logs"
+    logs_directory.mkdir()
+    if file_contents is not None:
+        contents = (
+            file_contents
+            if isinstance(file_contents, bytes)
+            else file_contents.encode("utf-8")
+        )
+        (logs_directory / filename).write_bytes(contents)
+    monkeypatch.setattr(log_files_module, "LOGS_DIRECTORY", logs_directory)
+
+    with pytest.raises(LogFileError) as error:
+        read_selected_log(filename)
+
+    assert error.value.status_code == expected_status
+
+
+def test_selected_log_search_returns_matching_sap_vertex_404_excerpt():
+    analyzer = IncidentAnalyzer("test-key", "test-model")
+    function_call = SimpleNamespace(
+        type="function_call",
+        call_id="selected-log-call",
+        name="search_sample_logs",
+        arguments='{"query":"SAP Vertex 404"}',
+    )
+    draft = IncidentAnalysisDraft(
+        category="application",
+        severity="high",
+        summary="The SAP Vertex orders endpoint returned a 404",
+    )
+    analyzer._client = MagicMock()
+    analyzer._client.responses.parse = AsyncMock(
+        side_effect=[
+            SimpleNamespace(output=[function_call], output_parsed=None),
+            SimpleNamespace(output=[], output_parsed=draft),
+        ]
+    )
+    configure_authentication()
+    app.dependency_overrides[get_analyzer] = lambda: analyzer
+
+    response = client.post(
+        "/api/incidents/analyze",
+        json={
+            "description": "SAP Vertex order requests return HTTP 404.",
+            "log_filename": "incident-404.log",
+        },
+    )
+
+    assert response.status_code == 200
+    evidence = response.json()["evidence"]
+    assert evidence[0]["source_name"] == "incident-404.log"
+    assert "status=404" in evidence[0]["excerpt"]
+    continuation = analyzer._client.responses.parse.call_args_list[1].kwargs["input"]
+    tool_output = next(
+        item for item in continuation
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+    )
+    returned_evidence = json.loads(tool_output["output"])["evidence"]
+    assert len(returned_evidence) == 1
+    assert "synthetic-health" not in json.dumps(returned_evidence)
+    search_tool = next(
+        tool for tool in analyzer._client.responses.parse.call_args_list[0].kwargs["tools"]
+        if tool["name"] == "search_sample_logs"
+    )
+    assert set(search_tool["parameters"]["properties"]) == {"query"}
 
 
 def test_knowledge_base_retrieves_relevant_curated_sources():

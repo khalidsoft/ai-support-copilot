@@ -30,6 +30,7 @@ from app.auth import (
     require_roles,
 )
 from app.incident_service import IncidentAnalyzer
+from app.log_files import LogFileError, read_selected_log
 from app.models import IncidentAnalysis, IncidentRequest, IncidentRecord, IncidentReviewRequest, IncidentStatus, IncidentSeverity
 from app.rate_limit import check_rate_limit
 from app.database import IncidentStore, PostgreSQLIncidentStore, CosmosIncidentStore, create_incident_store
@@ -242,7 +243,16 @@ async def analyze_incident(
     incident_store: IncidentStore | PostgreSQLIncidentStore | CosmosIncidentStore = Depends(get_incident_store),
 ) -> IncidentAnalysis:
     try:
-        analysis = await analyzer.analyze(request.description)
+        selected_log = (
+            read_selected_log(request.log_filename)
+            if request.log_filename is not None
+            else None
+        )
+    except LogFileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    try:
+        analysis = await analyzer.analyze(request.description, selected_log)
         incident_store.save(
             http_request.state.request_id,
             request.description,
